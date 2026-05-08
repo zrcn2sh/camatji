@@ -118,6 +118,21 @@ type RecommendationResponse = {
   message?: string;
 };
 
+type StatsPeriod = "weekly" | "monthly";
+type StatsRankRow = {
+  rank: number;
+  nickname: string;
+  count: number;
+};
+type StatsResponse = {
+  period: StatsPeriod;
+  shift?: number;
+  periodLabel?: string;
+  registeredTop: StatsRankRow[];
+  reviewTop: StatsRankRow[];
+  message?: string;
+};
+
 declare global {
   interface Window {
     kakao?: any;
@@ -218,6 +233,15 @@ export default function Home() {
   const [forcePasswordLoading, setForcePasswordLoading] = useState(false);
   const [forcePasswordError, setForcePasswordError] = useState<string | null>(null);
   const [forcePasswordSuccess, setForcePasswordSuccess] = useState<string | null>(null);
+  const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
+  const [statsPeriod, setStatsPeriod] = useState<StatsPeriod>("weekly");
+  const [statsShift, setStatsShift] = useState(0);
+  const [statsPeriodLabel, setStatsPeriodLabel] = useState("");
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [statsData, setStatsData] = useState<{ registeredTop: StatsRankRow[]; reviewTop: StatsRankRow[] } | null>(
+    null,
+  );
   const [isAdminRequestListModalOpen, setIsAdminRequestListModalOpen] = useState(false);
   const [adminRequests, setAdminRequests] = useState<AdminRequestItem[]>([]);
   const [adminRequestListLoading, setAdminRequestListLoading] = useState(false);
@@ -331,6 +355,12 @@ export default function Home() {
     return null;
   }, [loggedInUser]);
   const isAdmin = loggedInUser?.roleCode === "admin";
+  const getRankCrown = useCallback((rank: number) => {
+    if (rank === 1) return <span className="text-amber-300">👑</span>;
+    if (rank === 2) return <span className="text-slate-300">👑</span>;
+    if (rank === 3) return <span className="text-orange-400">👑</span>;
+    return null;
+  }, []);
   const selectedMainMenus = useMemo(
     () =>
       (selectedRestaurant?.mainMenu ?? "")
@@ -1834,6 +1864,34 @@ export default function Home() {
     }
   }, []);
 
+  const fetchStats = useCallback(async (period: StatsPeriod, shift = 0) => {
+    setStatsLoading(true);
+    setStatsError(null);
+    try {
+      const response = await fetch(`/api/stats/leaderboard?period=${period}&shift=${shift}`);
+      const data = (await response.json()) as StatsResponse;
+      if (!response.ok) {
+        throw new Error(data.message ?? "통계 조회에 실패했습니다.");
+      }
+      setStatsData({
+        registeredTop: data.registeredTop ?? [],
+        reviewTop: data.reviewTop ?? [],
+      });
+      setStatsPeriod(period);
+      setStatsShift(data.shift ?? shift);
+      setStatsPeriodLabel(data.periodLabel ?? "");
+    } catch (error) {
+      setStatsError(error instanceof Error ? error.message : "통계 조회에 실패했습니다.");
+    } finally {
+      setStatsLoading(false);
+    }
+  }, []);
+
+  const handleOpenStatsModal = useCallback(() => {
+    setIsStatsModalOpen(true);
+    void fetchStats(statsPeriod, statsShift);
+  }, [fetchStats, statsPeriod, statsShift]);
+
   const handleProcessPasswordResetRequest = useCallback(
     async (item: AdminRequestItem) => {
       if (item.status === "done") {
@@ -1969,8 +2027,11 @@ export default function Home() {
           onSubmit={handleSearchSubmit}
           className="pointer-events-auto mx-auto hidden max-w-7xl flex-wrap items-center gap-2 rounded-2xl border border-white/20 bg-slate-900/58 p-2 md:flex md:flex-nowrap md:gap-3 md:p-3 shadow-[0_14px_40px_rgba(2,6,23,0.5)] backdrop-blur-xl"
         >
-          <span className="hidden rounded-lg bg-orange-500 px-2 py-1 text-xs font-semibold md:inline-flex">
-            CAMATJI
+          <span className="hidden items-center gap-2 rounded-lg px-2 py-1 text-sm font-extrabold tracking-wide md:inline-flex">
+            <img src="/brand/camatji-icon.png" alt="" className="h-9 w-9 rounded-full object-cover" />
+            <span className="text-base font-black text-white drop-shadow-[0_2px_10px_rgba(15,23,42,0.45)]">
+              CAMATJI
+            </span>
           </span>
           <select
             value={selectedBase}
@@ -2060,59 +2121,75 @@ export default function Home() {
             {isRegisterMode ? "등록모드 ON" : "등록모드"}
           </button>
           {loggedInUser ? (
-            <div ref={accountMenuRef} className="relative hidden md:block">
+            <div className="hidden items-center gap-2 md:flex">
               <button
                 type="button"
-                onClick={() => setIsAccountMenuOpen((prev) => !prev)}
-                className="flex items-center gap-2 rounded-xl border border-emerald-300/30 bg-emerald-500/20 px-4 py-2 text-sm font-medium text-emerald-100"
+                onClick={handleOpenStatsModal}
+                className="rounded-xl border border-violet-300/40 bg-violet-500/20 px-4 py-2 text-sm font-medium text-violet-100 transition hover:bg-violet-500/30"
               >
-                <span>{loggedInUser.nickname}</span>
-                {accountRoleBadge ? (
-                  <span
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-emerald-200/60 bg-emerald-100/20 text-[11px] font-bold text-emerald-50"
-                    title={accountRoleBadge.title}
-                    aria-label={accountRoleBadge.title}
-                  >
-                    {accountRoleBadge.label}
-                  </span>
-                ) : null}
+                통계
               </button>
-              {isAccountMenuOpen ? (
-                <div className="absolute right-0 top-12 z-[70] w-40 rounded-xl border border-white/20 bg-slate-900/95 p-1 shadow-[0_16px_32px_rgba(2,6,23,0.5)]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAccountMenuOpen(false);
-                      window.alert("패스워드 변경 기능은 다음 단계에서 연결하겠습니다.");
-                    }}
-                    className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-100 transition hover:bg-slate-800/90"
-                  >
-                    패스워드 변경
-                  </button>
-                  {isAdmin ? (
+              <div ref={accountMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsAccountMenuOpen((prev) => !prev)}
+                  className="flex items-center gap-2 rounded-xl border border-emerald-300/30 bg-emerald-500/20 px-4 py-2 text-sm font-medium text-emerald-100"
+                >
+                  <span>{loggedInUser.nickname}</span>
+                  {accountRoleBadge ? (
+                    <span
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-emerald-200/60 bg-emerald-100/20 text-[11px] font-bold text-emerald-50"
+                      title={accountRoleBadge.title}
+                      aria-label={accountRoleBadge.title}
+                    >
+                      {accountRoleBadge.label}
+                    </span>
+                  ) : null}
+                </button>
+                {isAccountMenuOpen ? (
+                  <div className="absolute right-0 top-12 z-[70] w-40 rounded-xl border border-white/20 bg-slate-900/95 p-1 shadow-[0_16px_32px_rgba(2,6,23,0.5)]">
                     <button
                       type="button"
                       onClick={() => {
                         setIsAccountMenuOpen(false);
-                        void handleOpenAdminRequestList();
+                        window.alert("패스워드 변경 기능은 다음 단계에서 연결하겠습니다.");
                       }}
                       className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-100 transition hover:bg-slate-800/90"
                     >
-                      관리자요청
+                      패스워드 변경
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="w-full rounded-lg px-3 py-2 text-left text-sm text-rose-200 transition hover:bg-slate-800/90"
-                  >
-                    로그아웃
-                  </button>
-                </div>
-              ) : null}
+                    {isAdmin ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAccountMenuOpen(false);
+                          void handleOpenAdminRequestList();
+                        }}
+                        className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-100 transition hover:bg-slate-800/90"
+                      >
+                        관리자요청
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm text-rose-200 transition hover:bg-slate-800/90"
+                    >
+                      로그아웃
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             </div>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={handleOpenStatsModal}
+                className="hidden rounded-xl border border-violet-300/40 bg-violet-500/20 px-4 py-2 text-sm font-medium text-violet-100 transition hover:bg-violet-500/30 md:block"
+              >
+                통계
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -2144,17 +2221,24 @@ export default function Home() {
         </div>
       </header>
 
-      <div className="pointer-events-auto absolute left-3 top-3 z-40 md:hidden">
+      <div
+        className="pointer-events-auto absolute left-3 z-40 md:hidden"
+        style={{ top: "calc(env(safe-area-inset-top) + 0.5rem)" }}
+      >
         <button
           type="button"
           onClick={() => setIsMobileIntroOpen(true)}
-          className="inline-flex rounded-full border border-orange-300/40 bg-orange-500/85 px-3 py-1 text-[11px] font-semibold text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
+          className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-slate-900/75 px-3 py-1 text-[12px] font-extrabold tracking-wide text-white shadow-[0_8px_24px_rgba(15,23,42,0.45)]"
         >
-          camatji
+          <img src="/brand/camatji-icon.png" alt="" className="h-9 w-9 rounded-full object-cover" />
+          <span className="text-[13px] font-black text-white">CAMATJI</span>
         </button>
       </div>
 
-      <div className="pointer-events-auto absolute right-3 top-3 z-40 flex items-center gap-2 md:hidden">
+      <div
+        className="pointer-events-auto absolute right-3 z-40 flex items-center gap-2 md:hidden"
+        style={{ top: "calc(env(safe-area-inset-top) + 0.5rem)" }}
+      >
         {loggedInUser ? (
           <span className="inline-flex max-w-[96px] items-center rounded-full border border-emerald-300/40 bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-100 shadow-[0_8px_24px_rgba(16,185,129,0.28)]">
             <span className="truncate">{loggedInUser.nickname}</span>
@@ -3472,6 +3556,114 @@ export default function Home() {
         </div>
       ) : null}
 
+      {isStatsModalOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[72] hidden items-center justify-center bg-slate-950/65 p-6 backdrop-blur-sm md:flex">
+          <div className="w-full max-w-4xl rounded-2xl border border-white/20 bg-slate-900/95 p-5 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-semibold">통계</h3>
+                <p className="mt-1 text-xs text-slate-300">식당 등록/한줄평 작성 TOP 10</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsStatsModalOpen(false)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs"
+              >
+                닫기
+              </button>
+            </div>
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchStats("weekly", 0)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  statsPeriod === "weekly"
+                    ? "bg-orange-500 text-white"
+                    : "border border-white/20 bg-slate-800/80 text-slate-200"
+                }`}
+              >
+                주간
+              </button>
+              <button
+                type="button"
+                onClick={() => void fetchStats("monthly", 0)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  statsPeriod === "monthly"
+                    ? "bg-orange-500 text-white"
+                    : "border border-white/20 bg-slate-800/80 text-slate-200"
+                }`}
+              >
+                월간
+              </button>
+              </div>
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-slate-800/60 px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={() => void fetchStats(statsPeriod, statsShift - 1)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs text-slate-200"
+              >
+                {statsPeriod === "weekly" ? "전주" : "전월"}
+              </button>
+              <span className="min-w-[120px] text-center text-xs font-semibold text-slate-100">
+                {statsPeriodLabel || "-"}
+              </span>
+              <button
+                type="button"
+                onClick={() => void fetchStats(statsPeriod, statsShift + 1)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs text-slate-200"
+              >
+                {statsPeriod === "weekly" ? "다음주" : "다음월"}
+              </button>
+              </div>
+            </div>
+            {statsLoading ? (
+              <p className="mt-4 text-sm text-slate-300">통계를 불러오는 중...</p>
+            ) : statsError ? (
+              <p className="mt-4 text-sm text-rose-300">{statsError}</p>
+            ) : (
+              <div className="mt-4 grid grid-cols-2 gap-4">
+                {([
+                  { title: "식당 등록 TOP 10", rows: statsData?.registeredTop ?? [] },
+                  { title: "한줄평 작성 TOP 10", rows: statsData?.reviewTop ?? [] },
+                ] as const).map((section) => {
+                  const maxCount = Math.max(1, ...section.rows.map((row) => row.count));
+                  return (
+                    <div key={section.title} className="rounded-xl border border-white/10 bg-slate-800/50 p-3">
+                      <p className="mb-2 text-sm font-semibold text-slate-100">{section.title}</p>
+                      <div className="space-y-1.5">
+                        {section.rows.length === 0 ? (
+                          <p className="text-xs text-slate-400">집계 데이터가 없습니다.</p>
+                        ) : (
+                          section.rows.map((row) => (
+                            <div key={`${section.title}-${row.rank}-${row.nickname}`} className="text-xs">
+                              <div className="mb-0.5 flex items-center justify-between gap-2 text-slate-200">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="w-5 text-right text-slate-300">{row.rank}</span>
+                                  <span>{getRankCrown(row.rank)}</span>
+                                  <span className="truncate">{row.nickname}</span>
+                                </div>
+                                <span className="shrink-0 font-semibold">{row.count}</span>
+                              </div>
+                              <div className="h-2 rounded-full bg-slate-700/70">
+                                <div
+                                  className="h-2 rounded-full bg-cyan-400/90"
+                                  style={{ width: `${Math.max(8, (row.count / maxCount) * 100)}%` }}
+                                />
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
       {isForcePasswordResetModalOpen ? (
         <div className="pointer-events-auto absolute inset-0 z-[75] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl border border-amber-300/45 bg-slate-900/95 p-5 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
@@ -3531,23 +3723,26 @@ export default function Home() {
 
       <section
         className={`pointer-events-auto absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-t-3xl border-t border-white/15 bg-slate-900/90 text-[11px] backdrop-blur md:hidden ${
-          isMobileListCollapsed && panelView === "list" ? "h-[46px] p-2" : "max-h-[56vh] p-3"
+          isMobileListCollapsed ? "h-[46px] p-2" : "max-h-[56vh] p-3"
         }`}
+        style={{
+          bottom: "env(safe-area-inset-bottom)",
+          paddingBottom:
+            isMobileListCollapsed
+              ? "max(0.5rem, env(safe-area-inset-bottom))"
+              : "max(0.75rem, env(safe-area-inset-bottom))",
+        }}
       >
         <div className="mb-3 flex justify-center">
-          {panelView === "list" ? (
-            <button
-              type="button"
-              onClick={() => setIsMobileListCollapsed((prev) => !prev)}
-              className="px-2 py-0.5 text-[11px] font-semibold text-slate-300"
-            >
-              {isMobileListCollapsed ? "펼치기 ▲" : "접기 ▼"}
-            </button>
-          ) : (
-            <div className="h-1.5 w-14 rounded-full bg-slate-600" />
-          )}
+          <button
+            type="button"
+            onClick={() => setIsMobileListCollapsed((prev) => !prev)}
+            className="px-2 py-0.5 text-[11px] font-semibold text-slate-300"
+          >
+            {isMobileListCollapsed ? "펼치기 ▲" : "접기 ▼"}
+          </button>
         </div>
-        {!(isMobileListCollapsed && panelView === "list") ? (
+        {!isMobileListCollapsed ? (
         <>
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="flex gap-2">
