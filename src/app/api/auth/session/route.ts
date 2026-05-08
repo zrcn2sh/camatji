@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { parseSessionToken, SESSION_COOKIE_NAME } from "@/lib/server/session";
+import { getSupabaseAdminClient } from "@/lib/server/supabaseAdmin";
 
 export async function GET(request: Request) {
   const cookieHeader = request.headers.get("cookie") ?? "";
@@ -21,11 +22,19 @@ export async function GET(request: Request) {
     return NextResponse.json({ user: null }, { status: 401 });
   }
 
+  const supabase = getSupabaseAdminClient() as any;
+  const { data: member } = await supabase
+    .from("members")
+    .select("require_password_change")
+    .eq("username", payload.username)
+    .maybeSingle();
+
   return NextResponse.json({
     user: {
       username: payload.username,
       nickname: payload.nickname,
       roleCode: payload.roleCode,
+      requirePasswordChange: Boolean(member?.require_password_change),
     },
   });
 }

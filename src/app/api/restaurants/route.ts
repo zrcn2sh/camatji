@@ -12,6 +12,7 @@ type CreateRestaurantBody = {
   rating?: number;
   oneLineReview?: string;
   discountInfo?: string;
+  baseLabel?: string;
 };
 
 function normalizeRestaurantName(name: string) {
@@ -20,6 +21,18 @@ function normalizeRestaurantName(name: string) {
 
 function roundCoordinate(value: number) {
   return Math.round(value * 10000) / 10000;
+}
+
+function calculateStraightDistanceKm(fromLat: number, fromLng: number, toLat: number, toLng: number) {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const earthRadiusKm = 6371;
+  const dLat = toRad(toLat - fromLat);
+  const dLng = toRad(toLng - fromLng);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(fromLat)) * Math.cos(toRad(toLat)) * Math.sin(dLng / 2) ** 2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadiusKm * c;
 }
 
 function readCookie(cookieHeader: string, key: string) {
@@ -36,13 +49,35 @@ function readCookie(cookieHeader: string, key: string) {
   return cookies[key];
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    const cookieHeader = request.headers.get("cookie") ?? "";
+    const sessionToken = readCookie(cookieHeader, SESSION_COOKIE_NAME);
+    const session = parseSessionToken(sessionToken);
+    const url = new URL(request.url);
+    const includeHiddenRequested = url.searchParams.get("includeHidden") === "1";
+
     const supabase = getSupabaseAdminClient() as any;
-    const { data: restaurants, error: restaurantsError } = await supabase
+    let canIncludeHidden = false;
+    if (includeHiddenRequested && session) {
+      const { data: me } = await supabase
+        .from("members")
+        .select("role_code")
+        .eq("username", session.username)
+        .maybeSingle();
+      canIncludeHidden = me?.role_code === "admin";
+    }
+
+    let restaurantsQuery = supabase
       .from("restaurants")
-      .select("id, name, latitude, longitude, category, main_menu")
+      .select(
+        "id, name, latitude, longitude, category, main_menu, is_hidden, registered_base_label, base_distance_km",
+      )
       .order("created_at", { ascending: false });
+    if (!canIncludeHidden) {
+      restaurantsQuery = restaurantsQuery.eq("is_hidden", false);
+    }
+    const { data: restaurants, error: restaurantsError } = await restaurantsQuery;
 
     if (restaurantsError) {
       return NextResponse.json(
@@ -56,12 +91,20 @@ export async function GET() {
       return NextResponse.json({ restaurants: [] });
     }
 
-    const { data: details, error: detailsError } = await supabase
-      .from("restaurant_details")
-      .select("restaurant_id, rating")
-      .in("restaurant_id", ids)
-      .order("created_at", { ascending: false });
+    const [detailsResult, discountsResult] = await Promise.all([
+      supabase
+        .from("restaurant_details")
+        .select("restaurant_id, rating")
+        .in("restaurant_id", ids)
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("restaurant_discounts")
+        .select("restaurant_id, discount_info, created_at")
+        .in("restaurant_id", ids)
+        .order("created_at", { ascending: false }),
+    ]);
 
+    const detailsError = detailsResult.error;
     if (detailsError) {
       return NextResponse.json(
         { message: `식당 상세 조회 실패: ${detailsError.message}` },
@@ -70,7 +113,7 @@ export async function GET() {
     }
 
     const statsByRestaurantId = new Map<number, { ratingSum: number; ratingCount: number }>();
-    (details ?? []).forEach((detail: { restaurant_id: number; rating: number }) => {
+    (detailsResult.data ?? []).forEach((detail: { restaurant_id: number; rating: number }) => {
       const prev = statsByRestaurantId.get(detail.restaurant_id);
       if (!prev) {
         statsByRestaurantId.set(detail.restaurant_id, {
@@ -83,18 +126,15 @@ export async function GET() {
       prev.ratingCount += 1;
     });
 
-    const { data: discounts, error: discountsError } = await supabase
-      .from("restaurant_discounts")
-      .select("restaurant_id, discount_info, created_at")
-      .in("restaurant_id", ids)
-      .order("created_at", { ascending: false });
-
+    const discountsError = discountsResult.error;
     if (discountsError) {
       return NextResponse.json(
         { message: `할인정보 조회 실패: ${discountsError.message}` },
         { status: 500 },
       );
     }
+
+    const discounts = discountsResult.data;
 
     const latestDiscountByRestaurantId = new Map<number, string>();
     (discounts ?? []).forEach((row: { restaurant_id: number; discount_info: string }) => {
@@ -111,6 +151,9 @@ export async function GET() {
         longitude: number;
         category: string;
         main_menu: string;
+        is_hidden: boolean;
+        registered_base_label: string | null;
+        base_distance_km: number | null;
       }) => {
         const stats = statsByRestaurantId.get(row.id);
         return {
@@ -125,6 +168,12 @@ export async function GET() {
               ? Number((stats.ratingSum / stats.ratingCount).toFixed(1))
               : 0,
           discount: latestDiscountByRestaurantId.get(row.id) ?? "할인정보 없음",
+          isHidden: Boolean(row.is_hidden),
+          registeredBaseLabel: row.registered_base_label ?? null,
+          baseDistanceKm:
+            row.base_distance_km === null || row.base_distance_km === undefined
+              ? null
+              : Number(row.base_distance_km),
         };
       },
     );
@@ -150,6 +199,7 @@ export async function POST(request: Request) {
     const mainMenu = body.mainMenu?.trim() ?? "";
     const oneLineReview = body.oneLineReview?.trim() ?? "";
     const discountInfo = body.discountInfo?.trim() ?? "";
+    const baseLabel = body.baseLabel?.trim() ?? "";
     const latitude = Number(body.latitude);
     const longitude = Number(body.longitude);
     const rating = Math.max(0, Math.min(5, Number(body.rating) || 0));
@@ -206,6 +256,24 @@ export async function POST(request: Request) {
       );
     }
 
+    let registeredBaseLabel: string | null = null;
+    let baseDistanceKm: number | null = null;
+    if (baseLabel) {
+      const { data: office } = await supabase
+        .from("office_locations")
+        .select("label, latitude, longitude")
+        .eq("label", baseLabel)
+        .maybeSingle();
+      const officeLat = office?.latitude !== null ? Number(office?.latitude) : NaN;
+      const officeLng = office?.longitude !== null ? Number(office?.longitude) : NaN;
+      if (office?.label && Number.isFinite(officeLat) && Number.isFinite(officeLng)) {
+        registeredBaseLabel = office.label;
+        baseDistanceKm = Number(calculateStraightDistanceKm(officeLat, officeLng, latitude, longitude).toFixed(3));
+      } else {
+        registeredBaseLabel = baseLabel;
+      }
+    }
+
     const { data: restaurant, error: restaurantError } = await supabase
       .from("restaurants")
       .insert({
@@ -215,8 +283,10 @@ export async function POST(request: Request) {
         category,
         main_menu: mainMenu,
         created_by_member_id: member.id,
+        registered_base_label: registeredBaseLabel,
+        base_distance_km: baseDistanceKm,
       })
-      .select("id, name, latitude, longitude, category, main_menu")
+      .select("id, name, latitude, longitude, category, main_menu, registered_base_label, base_distance_km")
       .single();
 
     if (restaurantError || !restaurant) {
@@ -271,6 +341,11 @@ export async function POST(request: Request) {
         lng: Number(restaurant.longitude),
         rating,
         discount: discountInfo || "할인정보 없음",
+        registeredBaseLabel: restaurant.registered_base_label ?? null,
+        baseDistanceKm:
+          restaurant.base_distance_km === null || restaurant.base_distance_km === undefined
+            ? null
+            : Number(restaurant.base_distance_km),
       },
       message: "식당 정보가 등록되었습니다.",
     });

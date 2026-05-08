@@ -32,6 +32,77 @@ type DiscountHistoryItem = {
   nickname: string;
 };
 
+function isMissingRestaurantReviewStatsRpc(message: string) {
+  return (
+    message.includes("Could not find the function") ||
+    message.includes("schema cache") ||
+    message.includes("PGRST202")
+  );
+}
+
+/** RPC가 없거나 스키마 캐시에 없을 때는 rating 행만 읽어 집계합니다. */
+async function fetchRestaurantReviewStats(supabase: any, restaurantId: number) {
+  type StatsRow = {
+    avg_rating: number | string | null;
+    review_count: number | string | null;
+  };
+
+  const rpcResult = await supabase.rpc("restaurant_review_stats", {
+    p_restaurant_id: restaurantId,
+  });
+
+  if (!rpcResult.error && rpcResult.data != null) {
+    const rawStats = rpcResult.data as StatsRow[] | StatsRow | null;
+    const statsRow = Array.isArray(rawStats)
+      ? rawStats[0]
+      : rawStats && typeof rawStats === "object"
+        ? rawStats
+        : null;
+    if (
+      statsRow != null &&
+      (statsRow.review_count !== undefined || statsRow.avg_rating !== undefined)
+    ) {
+      return {
+        averageRating: Number(statsRow.avg_rating ?? 0),
+        totalCount: Number(statsRow.review_count ?? 0),
+        error: null as null,
+      };
+    }
+  }
+
+  if (rpcResult.error) {
+    const msg = rpcResult.error.message ?? "";
+    if (!isMissingRestaurantReviewStatsRpc(msg)) {
+      return { averageRating: 0, totalCount: 0, error: rpcResult.error };
+    }
+  }
+
+  const { data: ratingRows, error: rowsError } = await supabase
+    .from("restaurant_details")
+    .select("rating")
+    .eq("restaurant_id", restaurantId);
+
+  if (rowsError) {
+    return { averageRating: 0, totalCount: 0, error: rowsError };
+  }
+
+  const list = ratingRows ?? [];
+  const totalCount = list.length;
+  const averageRating =
+    totalCount > 0
+      ? Number(
+          (
+            list.reduce(
+              (acc: number, row: { rating: number }) => acc + Number(row.rating ?? 0),
+              0,
+            ) / totalCount
+          ).toFixed(1),
+        )
+      : 0;
+
+  return { averageRating, totalCount, error: null as null };
+}
+
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> },
@@ -51,114 +122,74 @@ export async function GET(
     const supabase = getSupabaseAdminClient() as any;
     const sessionToken = readCookie(request.headers.get("cookie") ?? "", SESSION_COOKIE_NAME);
     const session = parseSessionToken(sessionToken);
-    let currentMemberId: number | null = null;
-    if (session) {
-      const { data: me } = await supabase
-        .from("members")
-        .select("id")
-        .eq("username", session.username)
-        .maybeSingle();
-      currentMemberId = me?.id ?? null;
-    }
 
-    const { data: allDetails, error: allDetailsError } = await supabase
-      .from("restaurant_details")
-      .select("id, rating, created_at")
-      .eq("restaurant_id", restaurantId);
+    const [meResult, discountsResult, pageDetailsResult, statsOutcome] = await Promise.all([
+      session
+        ? supabase.from("members").select("id").eq("username", session.username).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      supabase
+        .from("restaurant_discounts")
+        .select("id, discount_info, created_at, created_by_member_id")
+        .eq("restaurant_id", restaurantId)
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("restaurant_details")
+        .select("id, one_line_review, created_by_member_id, created_at, rating")
+        .eq("restaurant_id", restaurantId)
+        .order("created_at", { ascending: false })
+        .range(from, to),
+      fetchRestaurantReviewStats(supabase, restaurantId),
+    ]);
 
-    if (allDetailsError) {
+    const currentMemberId =
+      session && meResult.data ? (meResult.data as { id: number }).id : null;
+    if (session && meResult.error) {
       return NextResponse.json(
-        { message: `상세 통계 조회 실패: ${allDetailsError.message}` },
+        { message: `사용자 조회 실패: ${meResult.error.message}` },
         { status: 500 },
       );
     }
 
-    const detailRows = allDetails ?? [];
-    const totalCount = detailRows.length;
+    if (statsOutcome.error) {
+      return NextResponse.json(
+        { message: `상세 통계 조회 실패: ${statsOutcome.error.message}` },
+        { status: 500 },
+      );
+    }
+
+    const { averageRating, totalCount } = statsOutcome;
     const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
-    const averageRating =
-      totalCount > 0
-        ? Number(
-            (detailRows.reduce((acc: number, row: { rating: number }) => acc + Number(row.rating), 0) /
-              totalCount).toFixed(1),
-          )
-        : 0;
-    const { data: discountRows, error: discountsError } = await supabase
-      .from("restaurant_discounts")
-      .select("id, discount_info, created_at, created_by_member_id")
-      .eq("restaurant_id", restaurantId)
-      .order("created_at", { ascending: false });
 
-    if (discountsError) {
+    if (discountsResult.error) {
       return NextResponse.json(
-        { message: `할인정보 조회 실패: ${discountsError.message}` },
+        { message: `할인정보 조회 실패: ${discountsResult.error.message}` },
         { status: 500 },
       );
     }
 
-    const discountMemberIds = [
-      ...new Set(
-        (discountRows ?? []).map((row: { created_by_member_id: number }) => row.created_by_member_id),
-      ),
+    if (pageDetailsResult.error) {
+      return NextResponse.json(
+        { message: `리뷰 목록 조회 실패: ${pageDetailsResult.error.message}` },
+        { status: 500 },
+      );
+    }
+
+    const discountRows = discountsResult.data ?? [];
+    const pageDetails = pageDetailsResult.data ?? [];
+
+    const memberIdsForNicknames = [
+      ...new Set([
+        ...discountRows.map((row: { created_by_member_id: number }) => row.created_by_member_id),
+        ...pageDetails.map((row: { created_by_member_id: number }) => row.created_by_member_id),
+      ]),
     ];
 
-    let discountNicknameMap = new Map<number, string>();
-    if (discountMemberIds.length > 0) {
-      const { data: discountMembers, error: discountMembersError } = await supabase
-        .from("members")
-        .select("id, nickname")
-        .in("id", discountMemberIds);
-      if (discountMembersError) {
-        return NextResponse.json(
-          { message: `할인정보 작성자 조회 실패: ${discountMembersError.message}` },
-          { status: 500 },
-        );
-      }
-      discountNicknameMap = new Map(
-        (discountMembers ?? []).map((member: { id: number; nickname: string }) => [
-          member.id,
-          member.nickname,
-        ]),
-      );
-    }
-
-    const discountHistory: DiscountHistoryItem[] = (discountRows ?? []).map(
-      (row: {
-        id: number;
-        discount_info: string;
-        created_at: string;
-        created_by_member_id: number;
-      }) => ({
-        id: row.id,
-        discountInfo: row.discount_info,
-        createdAt: row.created_at,
-        nickname: discountNicknameMap.get(row.created_by_member_id) ?? "익명",
-      }),
-    );
-
-    const discountInfoSummary = discountHistory[0]?.discountInfo ?? "할인정보 없음";
-
-    const { data: pageDetails, error: pageDetailsError } = await supabase
-      .from("restaurant_details")
-      .select("id, one_line_review, created_by_member_id, created_at, rating")
-      .eq("restaurant_id", restaurantId)
-      .order("created_at", { ascending: false })
-      .range(from, to);
-
-    if (pageDetailsError) {
-      return NextResponse.json(
-        { message: `리뷰 목록 조회 실패: ${pageDetailsError.message}` },
-        { status: 500 },
-      );
-    }
-
-    const memberIds = [...new Set((pageDetails ?? []).map((row: { created_by_member_id: number }) => row.created_by_member_id))];
     let nicknameMap = new Map<number, string>();
-    if (memberIds.length > 0) {
+    if (memberIdsForNicknames.length > 0) {
       const { data: members, error: membersError } = await supabase
         .from("members")
         .select("id, nickname")
-        .in("id", memberIds);
+        .in("id", memberIdsForNicknames);
 
       if (membersError) {
         return NextResponse.json(
@@ -172,7 +203,23 @@ export async function GET(
       );
     }
 
-    const reviews = (pageDetails ?? []).map(
+    const discountHistory: DiscountHistoryItem[] = discountRows.map(
+      (row: {
+        id: number;
+        discount_info: string;
+        created_at: string;
+        created_by_member_id: number;
+      }) => ({
+        id: row.id,
+        discountInfo: row.discount_info,
+        createdAt: row.created_at,
+        nickname: nicknameMap.get(row.created_by_member_id) ?? "익명",
+      }),
+    );
+
+    const discountInfoSummary = discountHistory[0]?.discountInfo ?? "할인정보 없음";
+
+    const reviews = pageDetails.map(
       (row: {
         id: number;
         one_line_review: string;

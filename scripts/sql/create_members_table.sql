@@ -34,11 +34,32 @@ create table if not exists public.office_locations (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.admin_requests (
+  id bigserial primary key,
+  username varchar(20) not null,
+  nickname varchar(20) not null,
+  category text not null check (category = 'password_reset'),
+  status text not null default 'pending' check (status in ('pending', 'done')),
+  created_at timestamptz not null default now()
+);
+
 alter table public.members
   add column if not exists role_code text not null default 'user';
 
 alter table public.members
   alter column role_code set default 'user';
+
+alter table public.members
+  add column if not exists failed_login_count integer not null default 0;
+
+alter table public.members
+  add column if not exists is_locked boolean not null default false;
+
+alter table public.members
+  add column if not exists locked_at timestamptz;
+
+alter table public.members
+  add column if not exists require_password_change boolean not null default false;
 
 do $$
 begin
@@ -67,6 +88,15 @@ create table if not exists public.restaurants (
 
 alter table public.restaurants
   add column if not exists created_by_member_id bigint;
+
+alter table public.restaurants
+  add column if not exists is_hidden boolean not null default false;
+
+alter table public.restaurants
+  add column if not exists registered_base_label text;
+
+alter table public.restaurants
+  add column if not exists base_distance_km numeric(8, 3);
 
 update public.restaurants
 set created_by_member_id = (
@@ -162,6 +192,9 @@ end $$;
 
 create index if not exists idx_restaurants_created_at on public.restaurants (created_at desc);
 create index if not exists idx_restaurants_category on public.restaurants (category);
+create index if not exists idx_restaurants_is_hidden on public.restaurants (is_hidden);
+create index if not exists idx_restaurants_registered_base_label
+  on public.restaurants (registered_base_label);
 create unique index if not exists idx_restaurants_unique_normalized_location
   on public.restaurants (
     (regexp_replace(lower(name), '\s+', '', 'g')),
@@ -191,10 +224,13 @@ end $$;
 
 create index if not exists idx_members_created_at on public.members (created_at desc);
 create index if not exists idx_office_locations_created_at on public.office_locations (created_at desc);
+create index if not exists idx_admin_requests_created_at on public.admin_requests (created_at desc);
+create index if not exists idx_admin_requests_status on public.admin_requests (status);
 
 alter table public.member_roles enable row level security;
 alter table public.members enable row level security;
 alter table public.office_locations enable row level security;
+alter table public.admin_requests enable row level security;
 
 do $$
 begin
@@ -207,6 +243,24 @@ begin
   ) then
     create policy member_roles_service_role_all
       on public.member_roles
+      for all
+      to service_role
+      using (true)
+      with check (true);
+  end if;
+end $$;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_policies
+    where schemaname = 'public'
+      and tablename = 'admin_requests'
+      and policyname = 'admin_requests_service_role_all'
+  ) then
+    create policy admin_requests_service_role_all
+      on public.admin_requests
       for all
       to service_role
       using (true)
@@ -266,3 +320,23 @@ begin
       with check (true);
   end if;
 end $$;
+
+create or replace function public.restaurant_review_stats(p_restaurant_id bigint)
+returns table (avg_rating numeric, review_count bigint)
+language sql
+stable
+set search_path = public
+as $$
+  select
+    case
+      when count(*) = 0 then 0::numeric
+      else round(avg(rating::numeric), 1)
+    end as avg_rating,
+    count(*)::bigint as review_count
+  from public.restaurant_details
+  where restaurant_id = p_restaurant_id;
+$$;
+
+grant execute on function public.restaurant_review_stats(bigint) to service_role;
+grant execute on function public.restaurant_review_stats(bigint) to anon;
+grant execute on function public.restaurant_review_stats(bigint) to authenticated;

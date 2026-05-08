@@ -12,18 +12,60 @@ import {
 
 type PanelView = "list" | "detail" | "filter";
 type SearchMode = "name" | "recommend";
+type RestaurantSortOption = "distance_asc" | "rating_desc" | "name_asc" | "name_desc";
 
 type Restaurant = {
   id: number;
   name: string;
   category: string;
   mainMenu?: string;
+  isHidden?: boolean;
+  registeredBaseLabel?: string | null;
+  baseDistanceKm?: number | null;
   rating: number;
   discount: string;
   distance: string;
   lat: number;
   lng: number;
 };
+
+/** 같은 좌표를(줌 기준) 한 지점으로 묶고 원형(spiderfy)으로 살짝 벌려 겹침을 줄입니다. */
+function buildRestaurantOverlayLayout(restaurants: Restaurant[], bucketDecimals: number) {
+  const bucketKey = (r: Restaurant) =>
+    `${Number(r.lat).toFixed(bucketDecimals)}_${Number(r.lng).toFixed(bucketDecimals)}`;
+  const buckets = new Map<string, Restaurant[]>();
+  for (const r of restaurants) {
+    const k = bucketKey(r);
+    const existing = buckets.get(k);
+    if (existing) {
+      existing.push(r);
+    } else {
+      buckets.set(k, [r]);
+    }
+  }
+  const layout = new Map<number, { lat: number; lng: number }>();
+  buckets.forEach((group) => {
+    group.sort((a, b) => a.id - b.id);
+    const n = group.length;
+    // 줌이 낮을수록(더 많이 뭉칠수록) 더 넓게 벌립니다.
+    const ringBase = 0.00005 + Math.max(0, 5 - bucketDecimals) * 0.00002;
+    const ringStep = 0.00002;
+    const ringMax = 0.00035;
+    group.forEach((r, i) => {
+      let lat = r.lat;
+      let lng = r.lng;
+      if (n > 1) {
+        const angle = (2 * Math.PI * i) / n;
+        const latRad = (r.lat * Math.PI) / 180;
+        const ring = ringBase + Math.min(ringStep * Math.max(0, n - 1), ringMax);
+        lat = r.lat + ring * Math.sin(angle);
+        lng = r.lng + (ring * Math.cos(angle)) / Math.cos(latRad);
+      }
+      layout.set(r.id, { lat, lng });
+    });
+  });
+  return layout;
+}
 
 type RestaurantNote = {
   rating: number;
@@ -51,6 +93,31 @@ type RestaurantReviewState = {
   totalCount: number;
 };
 
+type AdminRequestItem = {
+  id: number;
+  username: string;
+  nickname: string;
+  category: "password_reset";
+  status: "pending" | "done";
+  createdAt: string;
+};
+
+type RecommendationResponse = {
+  restaurants?: Array<{
+    id: number;
+    name: string;
+    category: string;
+    mainMenu?: string;
+    rating?: number;
+    lat: number;
+    lng: number;
+    baseDistanceKm?: number | null;
+    distance?: string;
+  }>;
+  reasons?: string[];
+  message?: string;
+};
+
 declare global {
   interface Window {
     kakao?: any;
@@ -59,6 +126,41 @@ declare global {
 
 const restaurants: Restaurant[] = [];
 const PRIMARY_CATEGORIES = ["한식", "중식", "일식", "양식", "카페", "분식", "패스트푸드", "기타"] as const;
+const RECOMMEND_THINKING_FRAMES = [
+  "/ai-thinking/frame-1.png",
+  "/ai-thinking/frame-2.png",
+  "/ai-thinking/frame-3.png",
+  "/ai-thinking/frame-4.png",
+];
+
+const LOGIN_REQUIRED_FOR_REGISTER_MESSAGE =
+  "식당을 등록하실려면 로그인이 필요합니다.";
+
+function isOtherCategory(value: string | null | undefined) {
+  return (value ?? "").trim() === "기타";
+}
+
+function truncateRestaurantLabel(name: string, maxChars = 10) {
+  const trimmed = name.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, maxChars)}...`;
+}
+
+function getRatingBadgePalette(rating: number) {
+  if (rating >= 4.5) {
+    return { background: "#166534", border: "rgba(134,239,172,0.9)", text: "#dcfce7" };
+  }
+  if (rating >= 4.0) {
+    return { background: "#1d4ed8", border: "rgba(147,197,253,0.9)", text: "#dbeafe" };
+  }
+  if (rating >= 3.0) {
+    return { background: "#c2410c", border: "rgba(253,186,116,0.9)", text: "#ffedd5" };
+  }
+  return { background: "#374151", border: "rgba(209,213,219,0.9)", text: "#f3f4f6" };
+}
+
 type BranchLocation = {
   id: number;
   label: string;
@@ -88,17 +190,39 @@ const DEFAULT_BRANCHES: BranchLocation[] = [
 ];
 
 export default function Home() {
-  const [loggedInUser, setLoggedInUser] = useState<{
+  type AuthUser = {
     username: string;
     nickname: string;
     roleCode: string;
-  } | null>(null);
+    requirePasswordChange?: boolean;
+  };
+
+  const [loggedInUser, setLoggedInUser] = useState<AuthUser | null>(null);
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [isLoginLocked, setIsLoginLocked] = useState(false);
+  const [isAdminRequestModalOpen, setIsAdminRequestModalOpen] = useState(false);
+  const [adminRequestUsername, setAdminRequestUsername] = useState("");
+  const [adminRequestNickname, setAdminRequestNickname] = useState("");
+  const [adminRequestSubmitting, setAdminRequestSubmitting] = useState(false);
+  const [adminRequestError, setAdminRequestError] = useState<string | null>(null);
+  const [adminRequestSuccess, setAdminRequestSuccess] = useState<string | null>(null);
+  const [isForcePasswordResetModalOpen, setIsForcePasswordResetModalOpen] = useState(false);
+  const [forcePasswordCurrent, setForcePasswordCurrent] = useState("");
+  const [forcePasswordNew, setForcePasswordNew] = useState("");
+  const [forcePasswordConfirm, setForcePasswordConfirm] = useState("");
+  const [forcePasswordLoading, setForcePasswordLoading] = useState(false);
+  const [forcePasswordError, setForcePasswordError] = useState<string | null>(null);
+  const [forcePasswordSuccess, setForcePasswordSuccess] = useState<string | null>(null);
+  const [isAdminRequestListModalOpen, setIsAdminRequestListModalOpen] = useState(false);
+  const [adminRequests, setAdminRequests] = useState<AdminRequestItem[]>([]);
+  const [adminRequestListLoading, setAdminRequestListLoading] = useState(false);
+  const [adminRequestListError, setAdminRequestListError] = useState<string | null>(null);
+  const [adminRequestProcessingId, setAdminRequestProcessingId] = useState<number | null>(null);
   const [isSignupModalOpen, setIsSignupModalOpen] = useState(false);
   const [signupUsername, setSignupUsername] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
@@ -123,9 +247,20 @@ export default function Home() {
   const [branchError, setBranchError] = useState<string | null>(null);
   const [panelView, setPanelView] = useState<PanelView>("list");
   const [selectedId, setSelectedId] = useState<number>(restaurants[0]?.id ?? -1);
+  const selectedIdRef = useRef<number>(restaurants[0]?.id ?? -1);
   const [searchInput, setSearchInput] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("name");
+  const [restaurantSortOption, setRestaurantSortOption] = useState<RestaurantSortOption>("rating_desc");
+  const [selectedCategoryFilters, setSelectedCategoryFilters] = useState<string[]>([]);
+  const [isCategoryFilterExpanded, setIsCategoryFilterExpanded] = useState(true);
   const [appliedQuery, setAppliedQuery] = useState("");
+  const [recommendReasonLines, setRecommendReasonLines] = useState<string[]>([]);
+  const [isRecommendLoading, setIsRecommendLoading] = useState(false);
+  const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
+  const [isMobileReviewComposerOpen, setIsMobileReviewComposerOpen] = useState(false);
+  const [isMobileIntroOpen, setIsMobileIntroOpen] = useState(false);
+  const [isMobileListCollapsed, setIsMobileListCollapsed] = useState(false);
+  const [recommendThinkingFrameIndex, setRecommendThinkingFrameIndex] = useState(0);
   const [baseRestaurants, setBaseRestaurants] = useState<Restaurant[]>(restaurants);
   const [restaurantResults, setRestaurantResults] = useState<Restaurant[]>(restaurants);
   const [visibleRestaurantResults, setVisibleRestaurantResults] = useState<Restaurant[]>(restaurants);
@@ -161,6 +296,7 @@ export default function Home() {
   const [discountInput, setDiscountInput] = useState("");
   const [reviewInput, setReviewInput] = useState("");
   const [mapError, setMapError] = useState<string | null>(null);
+  const [isLoginRequiredDialogOpen, setIsLoginRequiredDialogOpen] = useState(false);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<any>(null);
@@ -194,6 +330,7 @@ export default function Home() {
     }
     return null;
   }, [loggedInUser]);
+  const isAdmin = loggedInUser?.roleCode === "admin";
   const selectedMainMenus = useMemo(
     () =>
       (selectedRestaurant?.mainMenu ?? "")
@@ -209,6 +346,100 @@ export default function Home() {
   const visibleKakaoRestaurants = useMemo(
     () => visibleRestaurantResults.filter((restaurant) => restaurant.distance !== "등록 식당"),
     [visibleRestaurantResults],
+  );
+  const visibleCategoryOptions = useMemo(() => {
+    const categories = Array.from(
+      new Set(
+        visibleRestaurantResults
+          .map((restaurant) => (restaurant.category ?? "").trim())
+          .filter(Boolean),
+      ),
+    );
+    const primaryOrdered = PRIMARY_CATEGORIES.filter((item) => categories.includes(item));
+    const others = categories
+      .filter((item) => !PRIMARY_CATEGORIES.includes(item as (typeof PRIMARY_CATEGORIES)[number]))
+      .sort((a, b) => a.localeCompare(b, "ko"));
+    return [...primaryOrdered, ...others];
+  }, [visibleRestaurantResults]);
+
+  const applyCategoryFilters = useCallback(
+    (list: Restaurant[]) => {
+      if (selectedCategoryFilters.length === 0) {
+        return list;
+      }
+      return list.filter((restaurant) => selectedCategoryFilters.includes((restaurant.category ?? "").trim()));
+    },
+    [selectedCategoryFilters],
+  );
+
+  const parseRestaurantDistanceKm = useCallback((restaurant: Restaurant) => {
+    if (restaurant.baseDistanceKm !== null && restaurant.baseDistanceKm !== undefined) {
+      return Number(restaurant.baseDistanceKm);
+    }
+    const raw = restaurant.distance?.trim() ?? "";
+    const meterMatch = raw.match(/^([\d.]+)\s*m$/i);
+    if (meterMatch) {
+      return Number(meterMatch[1]) / 1000;
+    }
+    const kmMatch = raw.match(/^([\d.]+)\s*km$/i);
+    if (kmMatch) {
+      return Number(kmMatch[1]);
+    }
+    return Number.POSITIVE_INFINITY;
+  }, []);
+  const getPrimaryMainMenu = useCallback((restaurant: Restaurant) => {
+    const first = (restaurant.mainMenu ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)[0];
+    return first ?? "메뉴 미등록";
+  }, []);
+  const getStraightDistanceLabel = useCallback(
+    (restaurant: Restaurant) => {
+      const km = parseRestaurantDistanceKm(restaurant);
+      if (!Number.isFinite(km)) {
+        return "거리 미등록";
+      }
+      return `${km.toFixed(2)}km`;
+    },
+    [parseRestaurantDistanceKm],
+  );
+
+  const sortRestaurants = useCallback(
+    (list: Restaurant[]) => {
+      const copied = [...list];
+      copied.sort((a, b) => {
+        if (restaurantSortOption === "distance_asc") {
+          const byDistance = parseRestaurantDistanceKm(a) - parseRestaurantDistanceKm(b);
+          if (Number.isFinite(byDistance) && byDistance !== 0) {
+            return byDistance;
+          }
+          return a.name.localeCompare(b.name, "ko");
+        }
+        if (restaurantSortOption === "rating_desc") {
+          const byRating = (Number(b.rating) || 0) - (Number(a.rating) || 0);
+          if (byRating !== 0) {
+            return byRating;
+          }
+          return a.name.localeCompare(b.name, "ko");
+        }
+        if (restaurantSortOption === "name_desc") {
+          return b.name.localeCompare(a.name, "ko");
+        }
+        return a.name.localeCompare(b.name, "ko");
+      });
+      return copied;
+    },
+    [parseRestaurantDistanceKm, restaurantSortOption],
+  );
+
+  const sortedVisibleRegisteredRestaurants = useMemo(
+    () => sortRestaurants(applyCategoryFilters(visibleRegisteredRestaurants)),
+    [applyCategoryFilters, sortRestaurants, visibleRegisteredRestaurants],
+  );
+  const sortedVisibleKakaoRestaurants = useMemo(
+    () => sortRestaurants(applyCategoryFilters(visibleKakaoRestaurants)),
+    [applyCategoryFilters, sortRestaurants, visibleKakaoRestaurants],
   );
 
   const getRestaurantKey = useCallback(
@@ -252,26 +483,82 @@ export default function Home() {
     markerRefs.current.forEach((marker) => marker.setMap(null));
     markerRefs.current = [];
 
-    list.forEach((restaurant) => {
+    const level = mapRef.current.getLevel?.() ?? 5;
+    // 줌 아웃일수록 더 낮은 정밀도(더 뭉치기)로 버킷을 나눕니다.
+    const bucketDecimals = level >= 8 ? 5 : level >= 6 ? 4 : level >= 4 ? 3 : 2;
+    const bucketKey = (r: Restaurant) =>
+      `${Number(r.lat).toFixed(bucketDecimals)}_${Number(r.lng).toFixed(bucketDecimals)}`;
+
+    const bucketSizeByKey = new Map<string, number>();
+    list.forEach((r) => {
+      const k = bucketKey(r);
+      bucketSizeByKey.set(k, (bucketSizeByKey.get(k) ?? 0) + 1);
+    });
+
+    const overlayLayout = buildRestaurantOverlayLayout(list, bucketDecimals);
+
+    list.forEach((restaurant, listIndex) => {
+      const adjusted = overlayLayout.get(restaurant.id);
+      const markerLat = adjusted?.lat ?? restaurant.lat;
+      const markerLng = adjusted?.lng ?? restaurant.lng;
       const info = getDisplayInfo(restaurant);
-      const ratingText = (Number(info.rating) || 0).toFixed(1);
-      const isSelected = selectedId === restaurant.id;
+      const ratingValue = Number(info.rating) || 0;
+      const ratingText = ratingValue.toFixed(1);
+      const isSelected = selectedIdRef.current === restaurant.id;
+      const groupSize = bucketSizeByKey.get(bucketKey(restaurant)) ?? 1;
+      const isClustered = groupSize > 1;
+      const ratingPalette = getRatingBadgePalette(ratingValue);
       const content = document.createElement("button");
       content.type = "button";
-      content.style.maxWidth = "220px";
-      content.style.padding = "4px 10px";
-      content.style.borderRadius = "9999px";
-      content.style.border = isSelected ? "2px solid #fdba74" : "1px solid #ffffff";
+      content.style.position = "relative";
+      content.style.display = "inline-flex";
+      content.style.alignItems = "center";
+      content.style.justifyContent = "flex-start";
+      content.style.maxWidth = isClustered ? "160px" : "180px";
+      content.style.minWidth = isClustered ? "120px" : "132px";
+      content.style.padding = isClustered ? "6px 28px 6px 10px" : "7px 30px 7px 12px";
+      content.style.borderRadius = "8px";
+      content.style.border = "none";
       content.style.background = isSelected ? "rgba(249,115,22,0.92)" : "rgba(15,23,42,0.92)";
       content.style.color = "#ffffff";
-      content.style.fontSize = "12px";
+      content.style.fontSize = isClustered ? "11px" : "12px";
       content.style.fontWeight = "700";
-      content.style.whiteSpace = "nowrap";
-      content.style.overflow = "hidden";
-      content.style.textOverflow = "ellipsis";
-      content.style.boxShadow = "0 8px 18px rgba(2,6,23,0.4)";
+      content.style.boxShadow = isClustered
+        ? "0 6px 14px rgba(2,6,23,0.35)"
+        : "0 8px 18px rgba(2,6,23,0.4)";
       content.style.cursor = "pointer";
-      content.textContent = `${restaurant.name} ★${ratingText}`;
+      content.style.overflow = "visible";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = truncateRestaurantLabel(restaurant.name, 10);
+      nameSpan.style.display = "block";
+      nameSpan.style.maxWidth = "100%";
+      nameSpan.style.whiteSpace = "nowrap";
+      nameSpan.style.overflow = "hidden";
+      nameSpan.style.textOverflow = "ellipsis";
+
+      const ratingBadge = document.createElement("span");
+      ratingBadge.textContent = ratingText;
+      ratingBadge.style.position = "absolute";
+      ratingBadge.style.right = "-10px";
+      ratingBadge.style.top = "50%";
+      ratingBadge.style.transform = "translateY(-50%)";
+      ratingBadge.style.display = "inline-flex";
+      ratingBadge.style.alignItems = "center";
+      ratingBadge.style.justifyContent = "center";
+      ratingBadge.style.width = isClustered ? "26px" : "28px";
+      ratingBadge.style.height = isClustered ? "26px" : "28px";
+      ratingBadge.style.borderRadius = "9999px";
+      ratingBadge.style.background = isSelected ? "#1f2937" : ratingPalette.background;
+      ratingBadge.style.border = "none";
+      ratingBadge.style.boxShadow = "0 4px 10px rgba(2,6,23,0.35)";
+      ratingBadge.style.fontSize = "11px";
+      ratingBadge.style.fontWeight = "800";
+      ratingBadge.style.lineHeight = "1";
+      ratingBadge.style.color = isSelected ? "#facc15" : ratingPalette.text;
+
+      content.appendChild(nameSpan);
+      content.appendChild(ratingBadge);
       content.setAttribute("aria-label", `${restaurant.name} 평점 ${ratingText}`);
       // 마커 클릭이 지도 클릭으로 버블링되어 등록 안내가 뜨는 것을 방지
       content.addEventListener("click", (event) => event.stopPropagation());
@@ -285,14 +572,15 @@ export default function Home() {
 
       const marker = new window.kakao.maps.CustomOverlay({
         map: mapRef.current,
-        position: new window.kakao.maps.LatLng(restaurant.lat, restaurant.lng),
+        position: new window.kakao.maps.LatLng(markerLat, markerLng),
         content,
         yAnchor: 1.1,
+        zIndex: isSelected ? 10_000 : 100 + listIndex,
       });
 
       markerRefs.current.push(marker);
     });
-  }, [getDisplayInfo, selectedId]);
+  }, [getDisplayInfo]);
 
   const syncVisibleRestaurants = useCallback((source?: Restaurant[]) => {
       const target = source ?? restaurantResultsRef.current;
@@ -430,7 +718,7 @@ export default function Home() {
         window.kakao.maps.event.addListener(mapRef.current, "click", (mouseEvent: any) => {
           const latlng = mouseEvent.latLng;
           if (!loggedInUserRef.current) {
-            setMapError("식당을 등록하실려면 로그인이 필요합니다.");
+            setIsLoginRequiredDialogOpen(true);
             return;
           }
           const isMobile = window.matchMedia("(max-width: 767px)").matches;
@@ -475,6 +763,10 @@ export default function Home() {
       setSelectedId(restaurantResults[0]?.id ?? -1);
     }
   }, [restaurantResults, selectedId]);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   useEffect(() => {
     restaurantResultsRef.current = restaurantResults;
@@ -548,7 +840,7 @@ export default function Home() {
 
   function openCreateFormAt(lat: number, lng: number) {
     if (!loggedInUserRef.current) {
-      setMapError("식당을 등록하실려면 로그인이 필요합니다.");
+      setIsLoginRequiredDialogOpen(true);
       return;
     }
 
@@ -600,7 +892,7 @@ export default function Home() {
     }
 
     const resolvedCreateCategory =
-      createCategory === "기타" ? createCategoryCustom.trim() : createCategory.trim();
+      isOtherCategory(createCategory) ? createCategoryCustom.trim() : createCategory.trim();
     if (!pos || !createName.trim() || !resolvedCreateCategory || !createMainMenu.trim()) {
       setCreateFormError("식당명, 구분, 주요메뉴를 입력해주세요.");
       return;
@@ -620,6 +912,7 @@ export default function Home() {
           name: createName.trim(),
           latitude: pos.lat,
           longitude: pos.lng,
+          baseLabel: selectedBase,
           category: resolvedCreateCategory,
           mainMenu: createMainMenu.trim(),
           rating,
@@ -683,6 +976,7 @@ export default function Home() {
     createRating,
     createReview,
     loggedInUser,
+    selectedBase,
   ]);
 
   const handleSearchResultSelectForRegister = useCallback(
@@ -694,20 +988,71 @@ export default function Home() {
     [],
   );
 
-  const handleSearchSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSearchSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const query = searchInput.trim();
+    setIsMobileSearchOpen(false);
     if (searchMode === "recommend") {
       if (!query) {
         setMapError("추천 검색 문장을 입력해주세요.");
         return;
       }
-      setAppliedQuery(query);
-      setMapError("추천 검색은 준비 중입니다. 곧 AI 기반 추천 기능을 연결할 예정입니다.");
+      setIsRecommendLoading(true);
+      try {
+        const response = await fetch("/api/restaurants/recommend", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query,
+            limit: 5,
+            baseLat: currentBaseCoord.lat,
+            baseLng: currentBaseCoord.lng,
+            baseLabel: selectedBase,
+          }),
+        });
+        const data = (await response.json()) as RecommendationResponse;
+        if (!response.ok) {
+          throw new Error(data.message ?? "추천 검색에 실패했습니다.");
+        }
+        const recommended = (data.restaurants ?? []).map((item) => {
+          const matched = baseRestaurants.find((base) => base.id === item.id);
+          return {
+            ...(matched ?? {
+              id: item.id,
+              name: item.name,
+              category: item.category,
+              mainMenu: item.mainMenu ?? "",
+              rating: Number(item.rating) || 0,
+              discount: "할인정보 없음",
+              lat: item.lat,
+              lng: item.lng,
+              isHidden: false,
+              registeredBaseLabel: null,
+              baseDistanceKm: item.baseDistanceKm ?? null,
+            }),
+            distance:
+              item.distance ??
+              (item.baseDistanceKm !== null && item.baseDistanceKm !== undefined
+                ? `${item.baseDistanceKm.toFixed(1)}km`
+                : "거리 정보 없음"),
+          } as Restaurant;
+        });
+        setAppliedQuery(query);
+        setPanelView("list");
+        setRestaurantResults(recommended);
+        setRecommendReasonLines((data.reasons ?? []).slice(0, 3));
+        setMapError(null);
+      } catch (error) {
+        setMapError(error instanceof Error ? error.message : "추천 검색에 실패했습니다.");
+      } finally {
+        setIsRecommendLoading(false);
+      }
       return;
     }
 
+    setIsRecommendLoading(false);
     setAppliedQuery(query);
+    setRecommendReasonLines([]);
     setPanelView("list");
 
     if (!query) {
@@ -821,7 +1166,7 @@ export default function Home() {
 
     const review = reviewInput.trim();
     const category =
-      searchCategoryInput === "기타"
+      isOtherCategory(searchCategoryInput)
         ? searchCategoryCustomInput.trim()
         : searchCategoryInput.trim();
     const mainMenu = searchMainMenuInput.trim();
@@ -844,6 +1189,7 @@ export default function Home() {
           name: selectedRestaurant.name,
           latitude: selectedRestaurant.lat,
           longitude: selectedRestaurant.lng,
+          baseLabel: selectedBase,
           category,
           mainMenu,
           // 외부(네이버) 평점과 별개로, 사용자가 입력한 개인 평점은 저장
@@ -927,7 +1273,8 @@ export default function Home() {
   const refreshRegisteredRestaurants = useCallback(
     async (preserveSelected = true) => {
       try {
-        const response = await fetch("/api/restaurants");
+        const includeHidden = loggedInUserRef.current?.roleCode === "admin" ? "?includeHidden=1" : "";
+        const response = await fetch(`/api/restaurants${includeHidden}`);
         if (!response.ok) {
           return;
         }
@@ -951,6 +1298,62 @@ export default function Home() {
     [],
   );
 
+  const handleToggleRestaurantVisibility = useCallback(async () => {
+    if (!selectedRestaurant || selectedRestaurant.id <= 0 || !isAdmin) {
+      return;
+    }
+    const nextHidden = !Boolean(selectedRestaurant.isHidden);
+    const confirmed = window.confirm(
+      nextHidden
+        ? "이 식당을 미표시 처리하시겠습니까?"
+        : "이 식당을 다시 표시하시겠습니까?",
+    );
+    if (!confirmed) {
+      return;
+    }
+    try {
+      const response = await fetch(`/api/restaurants/${selectedRestaurant.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hidden: nextHidden }),
+      });
+      const data = (await response.json()) as { message?: string };
+      if (!response.ok) {
+        throw new Error(data.message ?? "식당 표시 상태 변경에 실패했습니다.");
+      }
+      await refreshRegisteredRestaurants();
+      setMapError(data.message ?? "식당 표시 상태가 변경되었습니다.");
+    } catch (error) {
+      setMapError(error instanceof Error ? error.message : "식당 표시 상태 변경에 실패했습니다.");
+    }
+  }, [isAdmin, refreshRegisteredRestaurants, selectedRestaurant]);
+
+  const handleDeleteRestaurant = useCallback(async () => {
+    if (!selectedRestaurant || selectedRestaurant.id <= 0 || !isAdmin) {
+      return;
+    }
+    const confirmed = window.confirm(
+      `[${selectedRestaurant.name}] 식당을 삭제하시겠습니까?\n삭제하면 리뷰/할인정보도 함께 제거됩니다.`,
+    );
+    if (!confirmed) {
+      return;
+    }
+    try {
+      const response = await fetch(`/api/restaurants/${selectedRestaurant.id}`, {
+        method: "DELETE",
+      });
+      const data = (await response.json()) as { message?: string };
+      if (!response.ok) {
+        throw new Error(data.message ?? "식당 삭제에 실패했습니다.");
+      }
+      await refreshRegisteredRestaurants(false);
+      setPanelView("list");
+      setMapError(data.message ?? "식당이 삭제되었습니다.");
+    } catch (error) {
+      setMapError(error instanceof Error ? error.message : "식당 삭제에 실패했습니다.");
+    }
+  }, [isAdmin, refreshRegisteredRestaurants, selectedRestaurant]);
+
   const openRestaurantEditModal = useCallback(() => {
     if (!selectedRestaurant || !isRegisteredRestaurant || selectedRestaurant.id <= 0) {
       return;
@@ -970,7 +1373,7 @@ export default function Home() {
       return;
     }
     const category =
-      editCategoryInput === "기타"
+      isOtherCategory(editCategoryInput)
         ? editCategoryCustomInput.trim()
         : editCategoryInput.trim();
     const mainMenu = editMainMenuInput.trim();
@@ -1256,7 +1659,7 @@ export default function Home() {
 
         const data = (await response.json()) as {
           message?: string;
-          user?: { username: string; nickname: string; roleCode: string };
+          user?: AuthUser;
         };
         if (!response.ok) {
           if (response.status === 403) {
@@ -1286,6 +1689,7 @@ export default function Home() {
       event.preventDefault();
       setLoginLoading(true);
       setLoginError(null);
+      setIsLoginLocked(false);
       try {
         const response = await fetch("/api/auth/login", {
           method: "POST",
@@ -1299,12 +1703,25 @@ export default function Home() {
         });
         const data = (await response.json()) as {
           message?: string;
-          user?: { username: string; nickname: string; roleCode: string };
+          locked?: boolean;
+          user?: AuthUser;
         };
-        if (!response.ok || !data.user) {
-          throw new Error(data.message ?? "로그인에 실패했습니다.");
+        if (!response.ok) {
+          setIsLoginLocked(Boolean(data.locked) || response.status === 423);
+          setLoginError(data.message ?? "로그인에 실패했습니다.");
+          return;
+        }
+        if (!data.user) {
+          setLoginError(data.message ?? "로그인에 실패했습니다.");
+          return;
         }
         setLoggedInUser(data.user);
+        setIsForcePasswordResetModalOpen(Boolean(data.user.requirePasswordChange));
+        setForcePasswordCurrent("");
+        setForcePasswordNew("");
+        setForcePasswordConfirm("");
+        setForcePasswordError(null);
+        setForcePasswordSuccess(null);
         setIsLoginModalOpen(false);
         setLoginPassword("");
       } catch (error) {
@@ -1320,7 +1737,142 @@ export default function Home() {
     await fetch("/api/auth/logout", { method: "POST" });
     setLoggedInUser(null);
     setIsAccountMenuOpen(false);
+    setIsForcePasswordResetModalOpen(false);
   }, []);
+
+  const handleForcePasswordReset = useCallback(async () => {
+    if (!forcePasswordCurrent || !forcePasswordNew || !forcePasswordConfirm) {
+      setForcePasswordError("현재 비밀번호와 새 비밀번호를 모두 입력해주세요.");
+      return;
+    }
+    setForcePasswordLoading(true);
+    setForcePasswordError(null);
+    setForcePasswordSuccess(null);
+    try {
+      const response = await fetch("/api/auth/password-change", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPassword: forcePasswordCurrent,
+          newPassword: forcePasswordNew,
+          newPasswordConfirm: forcePasswordConfirm,
+        }),
+      });
+      const data = (await response.json()) as { message?: string };
+      if (!response.ok) {
+        throw new Error(data.message ?? "비밀번호 재설정에 실패했습니다.");
+      }
+      setForcePasswordSuccess(data.message ?? "비밀번호가 변경되었습니다.");
+      setForcePasswordCurrent("");
+      setForcePasswordNew("");
+      setForcePasswordConfirm("");
+      setLoggedInUser((prev) => (prev ? { ...prev, requirePasswordChange: false } : prev));
+      setIsForcePasswordResetModalOpen(false);
+      setMapError("비밀번호가 변경되었습니다.");
+    } catch (error) {
+      setForcePasswordError(
+        error instanceof Error ? error.message : "비밀번호 재설정 요청에 실패했습니다.",
+      );
+    } finally {
+      setForcePasswordLoading(false);
+    }
+  }, [forcePasswordConfirm, forcePasswordCurrent, forcePasswordNew]);
+
+  const handleSubmitAdminRequest = useCallback(async () => {
+    const username = adminRequestUsername.trim();
+    const nickname = adminRequestNickname.trim();
+    if (!username || !nickname) {
+      setAdminRequestError("아이디와 별명을 입력해주세요.");
+      return;
+    }
+    setAdminRequestSubmitting(true);
+    setAdminRequestError(null);
+    setAdminRequestSuccess(null);
+    try {
+      const response = await fetch("/api/admin-requests", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username,
+          nickname,
+          category: "password_reset",
+        }),
+      });
+      const data = (await response.json()) as { message?: string };
+      if (!response.ok) {
+        throw new Error(data.message ?? "관리자 요청 접수에 실패했습니다.");
+      }
+      setAdminRequestSuccess(data.message ?? "관리자 요청이 접수되었습니다.");
+      setAdminRequestNickname("");
+    } catch (error) {
+      setAdminRequestError(error instanceof Error ? error.message : "관리자 요청 접수에 실패했습니다.");
+    } finally {
+      setAdminRequestSubmitting(false);
+    }
+  }, [adminRequestNickname, adminRequestUsername]);
+
+  const handleOpenAdminRequestList = useCallback(async () => {
+    setAdminRequestListLoading(true);
+    setAdminRequestListError(null);
+    try {
+      const response = await fetch("/api/admin-requests");
+      const data = (await response.json()) as {
+        message?: string;
+        requests?: AdminRequestItem[];
+      };
+      if (!response.ok) {
+        throw new Error(data.message ?? "관리자 요청 목록 조회에 실패했습니다.");
+      }
+      setAdminRequests(data.requests ?? []);
+      setIsAdminRequestListModalOpen(true);
+    } catch (error) {
+      setAdminRequestListError(
+        error instanceof Error ? error.message : "관리자 요청 목록 조회에 실패했습니다.",
+      );
+    } finally {
+      setAdminRequestListLoading(false);
+    }
+  }, []);
+
+  const handleProcessPasswordResetRequest = useCallback(
+    async (item: AdminRequestItem) => {
+      if (item.status === "done") {
+        setMapError("이미 처리된 요청입니다.");
+        return;
+      }
+      const confirmed = window.confirm(
+        `[${item.username} / ${item.nickname}] 요청의 패스워드를 아이디+1234로 초기화할까요?`,
+      );
+      if (!confirmed) {
+        return;
+      }
+      setAdminRequestProcessingId(item.id);
+      try {
+        const response = await fetch("/api/admin-requests", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            requestId: item.id,
+            username: item.username,
+            nickname: item.nickname,
+          }),
+        });
+        const data = (await response.json()) as { message?: string };
+        if (!response.ok) {
+          throw new Error(data.message ?? "요청 처리에 실패했습니다.");
+        }
+        setAdminRequests((prev) =>
+          prev.map((request) => (request.id === item.id ? { ...request, status: "done" } : request)),
+        );
+        setMapError(data.message ?? "패스워드가 초기화되었습니다.");
+      } catch (error) {
+        setMapError(error instanceof Error ? error.message : "요청 처리에 실패했습니다.");
+      } finally {
+        setAdminRequestProcessingId(null);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const restoreSession = async () => {
@@ -1330,10 +1882,11 @@ export default function Home() {
           return;
         }
         const data = (await response.json()) as {
-          user?: { username: string; nickname: string; roleCode: string };
+          user?: AuthUser;
         };
         if (data.user) {
           setLoggedInUser(data.user);
+          setIsForcePasswordResetModalOpen(Boolean(data.user.requirePasswordChange));
         }
       } catch {
         // Ignore session restore errors on initial load.
@@ -1343,12 +1896,8 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    void refreshRegisteredRestaurants(false);
-  }, [refreshRegisteredRestaurants]);
-
-  useEffect(() => {
-    void fetchBranches();
-  }, [fetchBranches]);
+    void Promise.all([refreshRegisteredRestaurants(false), fetchBranches()]);
+  }, [fetchBranches, refreshRegisteredRestaurants]);
 
   useEffect(() => {
     if (!isAccountMenuOpen) {
@@ -1367,6 +1916,27 @@ export default function Home() {
     window.addEventListener("mousedown", handleClickOutside);
     return () => window.removeEventListener("mousedown", handleClickOutside);
   }, [isAccountMenuOpen]);
+
+  useEffect(() => {
+    if (!isRecommendLoading) {
+      setRecommendThinkingFrameIndex(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRecommendThinkingFrameIndex((prev) => (prev + 1) % RECOMMEND_THINKING_FRAMES.length);
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [isRecommendLoading]);
+
+  useEffect(() => {
+    setIsMobileReviewComposerOpen(false);
+  }, [panelView, selectedId]);
+
+  useEffect(() => {
+    if (panelView !== "list" && isMobileListCollapsed) {
+      setIsMobileListCollapsed(false);
+    }
+  }, [isMobileListCollapsed, panelView]);
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-slate-950 text-white">
@@ -1387,11 +1957,6 @@ export default function Home() {
       >
         <div ref={mapContainerRef} className="absolute inset-0" />
         <div className="absolute inset-0 opacity-30 [background-image:linear-gradient(rgba(148,163,184,0.15)_1px,transparent_1px),linear-gradient(90deg,rgba(148,163,184,0.15)_1px,transparent_1px)] [background-size:48px_48px]" />
-        {mapError ? (
-          <div className="absolute left-1/2 top-20 z-40 -translate-x-1/2 rounded-xl border border-rose-400/50 bg-rose-500/20 px-4 py-2 text-sm text-rose-100 backdrop-blur">
-            {mapError}
-          </div>
-        ) : null}
         {!process.env.NEXT_PUBLIC_KAKAO_MAP_KEY ? (
           <div className="absolute left-1/2 top-20 z-40 -translate-x-1/2 rounded-xl border border-amber-300/50 bg-amber-500/20 px-4 py-2 text-sm text-amber-100 backdrop-blur">
             `NEXT_PUBLIC_KAKAO_MAP_KEY`가 비어 있어 지도 배경으로 표시됩니다.
@@ -1402,7 +1967,7 @@ export default function Home() {
       <header className="pointer-events-none absolute inset-x-0 top-0 z-30 p-2 md:p-6">
         <form
           onSubmit={handleSearchSubmit}
-          className="pointer-events-auto mx-auto flex max-w-7xl flex-wrap items-center gap-2 rounded-2xl border border-white/20 bg-slate-900/58 p-2 md:flex-nowrap md:gap-3 md:p-3 shadow-[0_14px_40px_rgba(2,6,23,0.5)] backdrop-blur-xl"
+          className="pointer-events-auto mx-auto hidden max-w-7xl flex-wrap items-center gap-2 rounded-2xl border border-white/20 bg-slate-900/58 p-2 md:flex md:flex-nowrap md:gap-3 md:p-3 shadow-[0_14px_40px_rgba(2,6,23,0.5)] backdrop-blur-xl"
         >
           <span className="hidden rounded-lg bg-orange-500 px-2 py-1 text-xs font-semibold md:inline-flex">
             CAMATJI
@@ -1441,7 +2006,7 @@ export default function Home() {
             className="h-10 w-full rounded-xl border border-white/15 bg-slate-800/65 px-4 text-sm outline-none placeholder:text-slate-400 md:flex-1"
             placeholder={
               searchMode === "recommend"
-                ? "(기능 준비 중) 예: 오늘은 국물 있는 따뜻한 음식 추천해줘"
+                ? '예: 오늘은 국물 있는 따뜻한 음식 추천해줘'
                 : "검색하고자 하는 식당을 입력하세요"
             }
             value={searchInput}
@@ -1449,9 +2014,10 @@ export default function Home() {
           />
           <button
             type="submit"
+            disabled={isRecommendLoading}
             className="rounded-xl border border-orange-300/30 bg-orange-500/85 px-3 py-2 text-sm font-semibold transition hover:bg-orange-500 md:px-4"
           >
-            검색
+            {isRecommendLoading ? "AI 분석 중..." : "검색"}
           </button>
           <button
             type="button"
@@ -1459,7 +2025,10 @@ export default function Home() {
               setSearchInput("");
               setAppliedQuery("");
               setMapError(null);
+              setIsLoginRequiredDialogOpen(false);
+              setIsRecommendLoading(false);
               setRestaurantResults(baseRestaurants);
+              setRecommendReasonLines([]);
               setSelectedId(baseRestaurants[0]?.id ?? -1);
               setPanelView("list");
               if (mapRef.current && window.kakao?.maps) {
@@ -1520,6 +2089,18 @@ export default function Home() {
                   >
                     패스워드 변경
                   </button>
+                  {isAdmin ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAccountMenuOpen(false);
+                        void handleOpenAdminRequestList();
+                      }}
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-100 transition hover:bg-slate-800/90"
+                    >
+                      관리자요청
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={handleLogout}
@@ -1537,6 +2118,7 @@ export default function Home() {
                 onClick={() => {
                   setIsLoginModalOpen(true);
                   setLoginError(null);
+                  setIsLoginLocked(false);
                 }}
                 className="hidden rounded-xl border border-cyan-300/40 bg-cyan-500/20 px-4 py-2 text-sm font-medium text-cyan-100 transition hover:bg-cyan-500/30 md:block"
               >
@@ -1545,13 +2127,13 @@ export default function Home() {
             </>
           )}
         </form>
-        <div className="pointer-events-auto mx-auto mt-2 flex max-w-7xl flex-wrap items-center gap-2">
+        <div className="pointer-events-auto mx-auto mt-2 hidden max-w-7xl flex-wrap items-center gap-2 md:flex">
           <p className="inline-flex rounded-xl border border-white/20 bg-slate-900/55 px-3 py-1 text-xs text-slate-200 shadow-[0_10px_24px_rgba(15,23,42,0.45)] backdrop-blur-xl">
             기준 위치: {baseLocations.find((base) => base.label === selectedBase)?.address ?? "-"}
           </p>
           {appliedQuery ? (
             <p className="inline-flex rounded-xl border border-cyan-200/30 bg-cyan-500/20 px-3 py-1 text-xs text-cyan-100 shadow-[0_10px_24px_rgba(34,211,238,0.25)] backdrop-blur-xl">
-              검색어: {appliedQuery} ({restaurantResults.length}건)
+              {searchMode === "recommend" ? "AI 추천 검색" : "검색어"}: {appliedQuery} ({visibleRestaurantResults.length}건)
             </p>
           ) : null}
           <p className="inline-flex rounded-xl border border-white/20 bg-slate-900/55 px-3 py-1 text-xs text-slate-200 shadow-[0_10px_24px_rgba(15,23,42,0.45)] backdrop-blur-xl">
@@ -1562,18 +2144,274 @@ export default function Home() {
         </div>
       </header>
 
-      <aside className="pointer-events-auto absolute left-6 top-40 z-20 hidden w-[360px] rounded-2xl border border-white/20 bg-slate-900/56 p-4 shadow-[0_20px_50px_rgba(2,6,23,0.5)] backdrop-blur-xl md:block">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-200">추천 맛집 목록</h2>
+      <div className="pointer-events-auto absolute left-3 top-3 z-40 md:hidden">
+        <button
+          type="button"
+          onClick={() => setIsMobileIntroOpen(true)}
+          className="inline-flex rounded-full border border-orange-300/40 bg-orange-500/85 px-3 py-1 text-[11px] font-semibold text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
+        >
+          camatji
+        </button>
+      </div>
+
+      <div className="pointer-events-auto absolute right-3 top-3 z-40 flex items-center gap-2 md:hidden">
+        {loggedInUser ? (
+          <span className="inline-flex max-w-[96px] items-center rounded-full border border-emerald-300/40 bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-100 shadow-[0_8px_24px_rgba(16,185,129,0.28)]">
+            <span className="truncate">{loggedInUser.nickname}</span>
+          </span>
+        ) : (
           <button
             type="button"
-            onClick={() => setPanelView("filter")}
-            className="text-xs text-slate-300 underline underline-offset-2"
+            onClick={() => {
+              setIsLoginModalOpen(true);
+              setLoginError(null);
+              setIsLoginLocked(false);
+            }}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-cyan-300/40 bg-cyan-500/85 text-base text-white shadow-[0_8px_24px_rgba(34,211,238,0.35)]"
+            aria-label="로그인"
+            title="로그인"
           >
-            필터 열기
+            👤
           </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            setIsMobileSearchOpen(true);
+            setMapError(null);
+          }}
+          className="rounded-full border border-cyan-300/40 bg-cyan-500/85 px-4 py-2 text-xs font-semibold text-white shadow-[0_8px_24px_rgba(34,211,238,0.35)]"
+        >
+          검색
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!loggedInUser) {
+              setMapError("로그인 후 등록모드를 사용할 수 있습니다.");
+              return;
+            }
+            setIsRegisterMode((prev) => !prev);
+          }}
+          className={`rounded-full border px-3 py-2 text-xs font-semibold transition ${
+            isRegisterMode
+              ? "border-orange-300/50 bg-orange-500/85 text-white"
+              : "border-white/25 bg-slate-800/85 text-slate-100"
+          }`}
+        >
+          {isRegisterMode ? "등록 ON" : "등록"}
+        </button>
+      </div>
+
+      {isMobileSearchOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[82] flex items-start justify-center bg-slate-950/70 p-3 backdrop-blur-sm md:hidden">
+          <form
+            onSubmit={handleSearchSubmit}
+            className="mt-10 w-full rounded-2xl border border-white/20 bg-slate-900/95 p-3 shadow-[0_20px_50px_rgba(2,6,23,0.6)]"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <p className="text-sm font-semibold text-slate-100">검색</p>
+              <button
+                type="button"
+                onClick={() => setIsMobileSearchOpen(false)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs text-slate-200"
+              >
+                닫기
+              </button>
+            </div>
+            <div className="space-y-2">
+              <select
+                value={selectedBase}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value === "__add_branch__") {
+                    setIsBranchModalOpen(true);
+                    setBranchError(null);
+                    return;
+                  }
+                  setSelectedBase(value);
+                }}
+                className="h-10 w-full rounded-xl border border-white/20 bg-slate-800/80 px-3 text-sm outline-none"
+              >
+                {baseLocations.map((base) => (
+                  <option key={base.id} value={base.label}>
+                    {base.label}
+                  </option>
+                ))}
+                {loggedInUser?.roleCode === "admin" ? (
+                  <option value="__add_branch__">+ 지사 추가</option>
+                ) : null}
+              </select>
+              <select
+                value={searchMode}
+                onChange={(event) => setSearchMode(event.target.value as SearchMode)}
+                className="h-10 w-full rounded-xl border border-white/20 bg-slate-800/80 px-3 text-sm outline-none"
+              >
+                <option value="name">식당 검색</option>
+                <option value="recommend">추천 검색</option>
+              </select>
+              <input
+                className="h-10 w-full rounded-xl border border-white/15 bg-slate-800/65 px-4 text-sm outline-none placeholder:text-slate-400"
+                placeholder={
+                  searchMode === "recommend"
+                    ? "예: 오늘은 국물 있는 따뜻한 음식 추천해줘"
+                    : "검색하고자 하는 식당을 입력하세요"
+                }
+                value={searchInput}
+                onChange={(event) => setSearchInput(event.target.value)}
+              />
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={isRecommendLoading}
+                  className="flex-1 rounded-xl border border-orange-300/30 bg-orange-500/85 px-3 py-2 text-sm font-semibold"
+                >
+                  {isRecommendLoading ? "AI 분석 중..." : "검색"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchInput("");
+                    setAppliedQuery("");
+                    setMapError(null);
+                    setIsLoginRequiredDialogOpen(false);
+                    setIsRecommendLoading(false);
+                    setRestaurantResults(baseRestaurants);
+                    setRecommendReasonLines([]);
+                    setSelectedId(baseRestaurants[0]?.id ?? -1);
+                    setPanelView("list");
+                    if (mapRef.current && window.kakao?.maps) {
+                      mapRef.current.setLevel(5);
+                      mapRef.current.panTo(
+                        new window.kakao.maps.LatLng(currentBaseCoord.lat, currentBaseCoord.lng),
+                      );
+                    }
+                  }}
+                  className="rounded-xl border border-white/20 bg-slate-800/75 px-3 py-2 text-sm font-medium"
+                >
+                  초기화
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
-        <div className="space-y-2">
+      ) : null}
+
+      {isMobileIntroOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[83] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm md:hidden">
+          <div className="w-full max-w-xs rounded-2xl border border-orange-300/40 bg-slate-900/95 p-4 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            <div className="flex items-center justify-between">
+              <p className="text-sm font-semibold text-orange-200">CAMATJI 소개</p>
+              <button
+                type="button"
+                onClick={() => setIsMobileIntroOpen(false)}
+                className="rounded-md border border-white/20 px-2 py-1 text-[11px] text-slate-200"
+              >
+                닫기
+              </button>
+            </div>
+            <p className="mt-3 text-[11px] leading-relaxed text-slate-200">
+              CAMATJI는 기준 위치 주변의 등록 식당을 지도에서 쉽게 찾고, 리뷰와 평점을 기록하며,
+              AI 추천 검색으로 상황에 맞는 식당을 빠르게 제안받을 수 있는 팀 점심 추천 서비스입니다.
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {isRecommendLoading ? (
+        <div className="pointer-events-auto absolute inset-0 z-[85] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-2xl rounded-2xl border border-violet-200/35 bg-slate-900/95 p-4 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            <div className="mb-3 flex items-center justify-center gap-2 text-violet-100">
+              <span className="text-sm font-semibold">AI가 식당을 고민중입니다</span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-100 [animation-delay:0ms]" />
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-100 [animation-delay:120ms]" />
+                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-violet-100 [animation-delay:240ms]" />
+              </span>
+            </div>
+            <div className="overflow-hidden rounded-xl border border-violet-200/30 bg-slate-800/65">
+              <img
+                src={RECOMMEND_THINKING_FRAMES[recommendThinkingFrameIndex]}
+                alt="AI 추천 분석 애니메이션"
+                className="h-auto w-full object-cover"
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <aside className="pointer-events-auto absolute left-6 top-40 z-20 hidden max-h-[calc(100vh-11rem)] w-[360px] overflow-hidden rounded-2xl border border-white/20 bg-slate-900/56 p-4 shadow-[0_20px_50px_rgba(2,6,23,0.5)] backdrop-blur-xl md:block">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-200">추천 맛집 목록</h2>
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs text-slate-300">정렬</span>
+            <select
+              value={restaurantSortOption}
+              onChange={(event) => setRestaurantSortOption(event.target.value as RestaurantSortOption)}
+              className="rounded-md border border-white/20 bg-slate-800/85 px-2 py-1 text-xs text-slate-100 outline-none"
+            >
+              <option value="rating_desc">평점 높은 순</option>
+              <option value="distance_asc">가까운 거리순</option>
+              <option value="name_asc">이름 순서</option>
+              <option value="name_desc">이름 역순</option>
+            </select>
+          </div>
+        </div>
+        <div className="mb-3 rounded-xl border border-white/10 bg-slate-800/45 p-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <p className="text-[11px] font-semibold text-slate-200">카테고리 선택</p>
+              <button
+                type="button"
+                onClick={() => setSelectedCategoryFilters([])}
+                className="rounded-md border border-white/20 px-2 py-0.5 text-[11px] text-slate-200"
+              >
+                모두해제
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsCategoryFilterExpanded((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-200"
+            >
+              <span>{isCategoryFilterExpanded ? "접기" : "열기"}</span>
+              <span className={`inline-block transition-transform ${isCategoryFilterExpanded ? "rotate-180" : ""}`}>
+                ▼
+              </span>
+            </button>
+          </div>
+          {isCategoryFilterExpanded ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {visibleCategoryOptions.map((category) => {
+                const selected = selectedCategoryFilters.includes(category);
+                return (
+                  <button
+                    key={category}
+                    type="button"
+                    onClick={() =>
+                      setSelectedCategoryFilters((prev) =>
+                        prev.includes(category)
+                          ? prev.filter((item) => item !== category)
+                          : [...prev, category],
+                      )
+                    }
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      selected
+                        ? "border-orange-300/60 bg-orange-500/30 text-orange-100"
+                        : "border-white/20 bg-slate-700/70 text-slate-200 hover:bg-slate-700"
+                    }`}
+                  >
+                    {category}
+                  </button>
+                );
+              })}
+              {visibleCategoryOptions.length === 0 ? (
+                <span className="text-[11px] text-slate-400">카테고리 없음</span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        <div className="max-h-[calc(100vh-16rem)] space-y-2 overflow-y-auto pr-1">
           {visibleRestaurantResults.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-slate-800/40 p-4 text-sm text-slate-300">
               {restaurantResults.length > 0
@@ -1582,12 +2420,14 @@ export default function Home() {
             </div>
           ) : (
             <>
-              {visibleRegisteredRestaurants.length > 0 ? (
+              {sortedVisibleRegisteredRestaurants.length > 0 ? (
                 <p className="px-1 text-[11px] font-semibold text-emerald-300">등록된 맛집</p>
               ) : null}
-              {visibleRegisteredRestaurants.map((restaurant) => (
+              {sortedVisibleRegisteredRestaurants.map((restaurant) => (
                 (() => {
                   const info = getDisplayInfo(restaurant);
+                  const primaryMenu = getPrimaryMainMenu(restaurant);
+                  const distanceLabel = getStraightDistanceLabel(restaurant);
                   return (
                 <button
                   key={restaurant.id}
@@ -1601,9 +2441,11 @@ export default function Home() {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-slate-100">{restaurant.name}</p>
+                      <p className="truncate text-xs font-semibold text-slate-100">
+                        {restaurant.name} / {primaryMenu}
+                      </p>
                       <p className="mt-0.5 truncate text-[11px] text-slate-300">
-                        {restaurant.category} · {info.discount}
+                        {restaurant.category} · {info.discount} · {distanceLabel}
                       </p>
                     </div>
                     <div className="shrink-0 rounded-md border border-cyan-300/60 bg-slate-700/80 px-2 py-1 text-xs font-bold text-cyan-100">
@@ -1614,12 +2456,16 @@ export default function Home() {
                   );
                 })()
               ))}
-              {visibleKakaoRestaurants.length > 0 ? (
-                <p className="px-1 pt-1 text-[11px] font-semibold text-cyan-300">카카오 검색 결과</p>
+              {sortedVisibleKakaoRestaurants.length > 0 ? (
+                <p className="px-1 pt-1 text-[11px] font-semibold text-cyan-300">
+                  {searchMode === "recommend" ? "AI 추천" : "카카오 검색 결과"}
+                </p>
               ) : null}
-              {visibleKakaoRestaurants.map((restaurant) => (
+              {sortedVisibleKakaoRestaurants.map((restaurant) => (
                 (() => {
                   const info = getDisplayInfo(restaurant);
+                  const primaryMenu = getPrimaryMainMenu(restaurant);
+                  const distanceLabel = getStraightDistanceLabel(restaurant);
                   return (
                 <button
                   key={restaurant.id}
@@ -1633,9 +2479,11 @@ export default function Home() {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-slate-100">{restaurant.name}</p>
+                      <p className="truncate text-xs font-semibold text-slate-100">
+                        {restaurant.name} / {primaryMenu}
+                      </p>
                       <p className="mt-0.5 truncate text-[11px] text-slate-300">
-                        {restaurant.category} · {info.discount}
+                        {restaurant.category} · {info.discount} · {distanceLabel}
                       </p>
                     </div>
                     <div className="shrink-0 rounded-md border border-cyan-300/60 bg-slate-700/80 px-2 py-1 text-xs font-bold text-cyan-100">
@@ -1648,6 +2496,21 @@ export default function Home() {
               ))}
             </>
           )}
+          {searchMode === "recommend" && recommendReasonLines.length > 0 ? (
+            <div className="mt-2 flex items-start gap-2 rounded-xl border border-cyan-200/30 bg-cyan-500/10 p-3 text-cyan-100">
+              <div
+                className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-cyan-200/40 bg-cyan-400/20 text-sm"
+                aria-label="AI 추천"
+                title="AI 추천"
+              >
+                🤖
+              </div>
+              <div className="relative flex-1 rounded-xl border border-cyan-200/35 bg-slate-900/45 px-3 py-2 text-xs leading-relaxed">
+                <span className="absolute -left-1 top-2 h-2 w-2 rotate-45 border-b border-l border-cyan-200/35 bg-slate-900/45" />
+                {recommendReasonLines.join(" ")}
+              </div>
+            </div>
+          ) : null}
         </div>
       </aside>
 
@@ -1659,15 +2522,24 @@ export default function Home() {
               <>
           <p className="text-xs text-slate-300">선택된 맛집</p>
           <div className="mt-1 flex items-center justify-between gap-2">
-            <h3 className="text-xl font-semibold">{selectedRestaurant.name}</h3>
+            <h3 className="text-xl font-semibold">
+              {selectedRestaurant.name}
+              {isAdmin && selectedRestaurant.isHidden ? (
+                <span className="ml-2 rounded-full border border-amber-300/60 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
+                  미표시
+                </span>
+              ) : null}
+            </h3>
             {isRegisteredRestaurant ? (
-              <button
-                type="button"
-                onClick={() => void openRestaurantEditModal()}
-                className="rounded-md border border-white/20 px-2 py-1 text-xs text-slate-200"
-              >
-                수정
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void openRestaurantEditModal()}
+                  className="rounded-md border border-white/20 px-2 py-1 text-xs text-slate-200"
+                >
+                  수정
+                </button>
+              </div>
             ) : null}
           </div>
           <div className="mt-2 flex items-center gap-2 text-sm text-slate-300">
@@ -1690,6 +2562,15 @@ export default function Home() {
               </>
             ) : null}
           </div>
+          {selectedRestaurant.registeredBaseLabel ? (
+            <p className="mt-1 text-xs text-slate-300">
+              {selectedRestaurant.registeredBaseLabel} 기준
+              {selectedRestaurant.baseDistanceKm !== null &&
+              selectedRestaurant.baseDistanceKm !== undefined
+                ? ` 직선거리 ${selectedRestaurant.baseDistanceKm.toFixed(3)}km`
+                : ""}
+            </p>
+          ) : null}
           {isRegisteredRestaurant ? (
             <>
               <div className="mt-4 space-y-2 text-xs">
@@ -1889,7 +2770,7 @@ export default function Home() {
                     ))}
                   </select>
                 </label>
-                {searchCategoryInput === "기타" ? (
+                {isOtherCategory(searchCategoryInput) ? (
                   <label className="block text-xs text-slate-300">
                     기타 종류 입력
                     <input
@@ -1993,7 +2874,7 @@ export default function Home() {
                   className="rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
                 />
               </div>
-              {createCategory === "기타" ? (
+              {isOtherCategory(createCategory) ? (
                 <input
                   value={createCategoryCustom}
                   onChange={(event) => setCreateCategoryCustom(event.target.value)}
@@ -2137,7 +3018,7 @@ export default function Home() {
                   ))}
                 </select>
               </label>
-              {editCategoryInput === "기타" ? (
+              {isOtherCategory(editCategoryInput) ? (
                 <label className="block text-xs text-slate-300">
                   기타 종류 입력
                   <input
@@ -2166,7 +3047,28 @@ export default function Home() {
                 </p>
               ) : null}
             </div>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              {isAdmin ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleRestaurantVisibility()}
+                    className="rounded-lg border border-amber-300/40 px-3 py-2 text-sm text-amber-100"
+                  >
+                    {selectedRestaurant.isHidden ? "표시" : "미표시"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteRestaurant()}
+                    className="rounded-lg border border-rose-300/40 px-3 py-2 text-sm text-rose-200"
+                  >
+                    삭제
+                  </button>
+                </div>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setIsRestaurantEditModalOpen(false)}
@@ -2181,6 +3083,59 @@ export default function Home() {
                 className="rounded-lg bg-orange-500 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
               >
                 {editRestaurantLoading ? "저장 중..." : "저장"}
+              </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {isLoginRequiredDialogOpen ? (
+        <div className="pointer-events-auto fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="login-required-dialog-title"
+            className="w-full max-w-sm rounded-2xl border border-white/20 bg-slate-900 p-5 shadow-[0_24px_60px_rgba(2,6,23,0.65)]"
+          >
+            <h3 id="login-required-dialog-title" className="text-base font-semibold text-white">
+              안내
+            </h3>
+            <p className="mt-3 text-sm leading-relaxed text-slate-200">
+              {LOGIN_REQUIRED_FOR_REGISTER_MESSAGE}
+            </p>
+            <div className="mt-6 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsLoginRequiredDialogOpen(false)}
+                className="rounded-xl bg-orange-500 px-5 py-2 text-sm font-semibold text-white transition hover:bg-orange-600"
+              >
+                확인
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {mapError ? (
+        <div className="pointer-events-auto fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="app-alert-dialog-title"
+            className="w-full max-w-sm rounded-2xl border border-white/20 bg-slate-900 p-5 shadow-[0_24px_60px_rgba(2,6,23,0.65)]"
+          >
+            <h3 id="app-alert-dialog-title" className="text-base font-semibold text-white">
+              알림
+            </h3>
+            <p className="mt-3 text-sm leading-relaxed text-slate-200">{mapError}</p>
+            <div className="mt-6 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setMapError(null)}
+                className="rounded-xl bg-orange-500 px-5 py-2 text-sm font-semibold text-white transition hover:bg-orange-600"
+              >
+                확인
               </button>
             </div>
           </div>
@@ -2327,6 +3282,21 @@ export default function Home() {
                   {loginError}
                 </p>
               ) : null}
+              {isLoginLocked ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminRequestUsername(loginUsername.trim());
+                    setAdminRequestNickname("");
+                    setAdminRequestError(null);
+                    setAdminRequestSuccess(null);
+                    setIsAdminRequestModalOpen(true);
+                  }}
+                  className="w-full rounded-lg border border-amber-300/40 bg-amber-500/20 px-3 py-2 text-sm font-medium text-amber-100"
+                >
+                  관리자에게 문의 요청
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => {
@@ -2350,52 +3320,338 @@ export default function Home() {
         </div>
       ) : null}
 
-      <section className="pointer-events-auto absolute inset-x-0 bottom-0 z-30 max-h-[56vh] overflow-y-auto rounded-t-3xl border-t border-white/15 bg-slate-900/90 p-4 backdrop-blur md:hidden">
-        <div className="mx-auto mb-3 h-1.5 w-14 rounded-full bg-slate-600" />
-        <div className="mb-3 flex gap-2">
-          <button
-            type="button"
-            onClick={() => setPanelView("list")}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${
-              panelView === "list"
-                ? "bg-orange-500 text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
-                : "border border-white/10 bg-slate-800/75 text-slate-300"
-            }`}
-          >
-            리스트
-          </button>
-          <button
-            type="button"
-            onClick={() => setPanelView("detail")}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${
-              panelView === "detail"
-                ? "bg-orange-500 text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
-                : "border border-white/10 bg-slate-800/75 text-slate-300"
-            }`}
-          >
-            상세
-          </button>
-          <button
-            type="button"
-            onClick={() => setPanelView("filter")}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${
-              panelView === "filter"
-                ? "bg-orange-500 text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
-                : "border border-white/10 bg-slate-800/75 text-slate-300"
-            }`}
-          >
-            필터
-          </button>
+      {isAdminRequestModalOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[60] flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/20 bg-slate-900/90 p-5 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            {(() => {
+              const isRequestSubmitted = Boolean(adminRequestSuccess);
+              return (
+                <>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-semibold">관리자 문의 요청</h3>
+                <p className="mt-1 text-xs text-slate-300">카테고리: 패스워드초기화</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAdminRequestModalOpen(false)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs"
+              >
+                닫기
+              </button>
+            </div>
+            <div className="mt-4 space-y-2">
+              <input
+                value={adminRequestUsername}
+                onChange={(event) => setAdminRequestUsername(event.target.value)}
+                placeholder="아이디"
+                disabled={isRequestSubmitted}
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
+              />
+              <input
+                value={adminRequestNickname}
+                onChange={(event) => setAdminRequestNickname(event.target.value)}
+                placeholder="별명"
+                disabled={isRequestSubmitted}
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
+              />
+              <select
+                value="password_reset"
+                disabled
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm text-slate-200 outline-none"
+              >
+                <option value="password_reset">패스워드초기화</option>
+              </select>
+              <p className="rounded-lg border border-cyan-300/35 bg-cyan-500/10 px-3 py-2 text-xs leading-relaxed text-cyan-100">
+                관리자가 아이디 별명을 확인 후 초기화를 진행합니다.
+                <br />
+                아이디 별명이 틀린 경우에는 패스워드 초기화가 불가합니다.
+                <br />
+                패스워드 초기화 후에 초기 비밀번호는{" "}
+                <span className="underline">"아이디+1234"</span>입니다.
+              </p>
+              {adminRequestError ? (
+                <p className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-2 text-xs text-rose-100">
+                  {adminRequestError}
+                </p>
+              ) : null}
+              {adminRequestSuccess ? (
+                <p className="rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-3 py-2 text-xs text-emerald-100">
+                  {adminRequestSuccess}
+                </p>
+              ) : null}
+            </div>
+            <div className="mt-4 flex justify-end">
+              {isRequestSubmitted ? (
+                <button
+                  type="button"
+                  onClick={() => setIsAdminRequestModalOpen(false)}
+                  className="rounded-lg border border-white/20 px-3 py-2 text-sm"
+                >
+                  닫기
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitAdminRequest()}
+                  disabled={adminRequestSubmitting}
+                  className="rounded-lg bg-orange-500 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
+                >
+                  {adminRequestSubmitting ? "저장 중..." : "저장"}
+                </button>
+              )}
+            </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+
+      {isAdminRequestListModalOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[65] flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-3xl rounded-2xl border border-white/20 bg-slate-900/95 p-5 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-semibold">관리자 요청 리스트</h3>
+                <p className="mt-1 text-xs text-slate-300">카테고리: 패스워드초기화</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAdminRequestListModalOpen(false)}
+                className="rounded-md border border-white/20 px-2 py-1 text-xs"
+              >
+                닫기
+              </button>
+            </div>
+            <div className="mt-4 max-h-[50vh] overflow-y-auto rounded-lg border border-white/10">
+              {adminRequestListLoading ? (
+                <p className="p-3 text-sm text-slate-300">불러오는 중...</p>
+              ) : adminRequestListError ? (
+                <p className="p-3 text-sm text-rose-300">{adminRequestListError}</p>
+              ) : adminRequests.length === 0 ? (
+                <p className="p-3 text-sm text-slate-300">등록된 관리자 요청이 없습니다.</p>
+              ) : (
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-800/80 text-slate-200">
+                    <tr>
+                      <th className="px-2 py-2 text-left">요청일시</th>
+                      <th className="px-2 py-2 text-left">아이디</th>
+                      <th className="px-2 py-2 text-left">별명</th>
+                      <th className="px-2 py-2 text-left">카테고리</th>
+                      <th className="px-2 py-2 text-left">상태</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {adminRequests.map((item) => (
+                      <tr key={item.id} className="border-t border-white/10 text-slate-100">
+                        <td className="px-2 py-2">{new Date(item.createdAt).toLocaleString("ko-KR")}</td>
+                        <td className="px-2 py-2">{item.username}</td>
+                        <td className="px-2 py-2">{item.nickname}</td>
+                        <td className="px-2 py-2">
+                          <div className="flex items-center gap-2">
+                            <span>{item.category === "password_reset" ? "패스워드초기화" : item.category}</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleProcessPasswordResetRequest(item)}
+                              disabled={item.status === "done" || adminRequestProcessingId === item.id}
+                              className="rounded border border-amber-300/50 bg-amber-500/20 px-1.5 py-0.5 text-[11px] text-amber-100 disabled:opacity-45"
+                            >
+                              {adminRequestProcessingId === item.id ? "처리중..." : "초기화"}
+                            </button>
+                          </div>
+                        </td>
+                        <td className="px-2 py-2">{item.status === "pending" ? "대기" : "완료"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {isForcePasswordResetModalOpen ? (
+        <div className="pointer-events-auto absolute inset-0 z-[75] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-amber-300/45 bg-slate-900/95 p-5 shadow-[0_20px_50px_rgba(2,6,23,0.6)]">
+            <div>
+              <h3 className="text-lg font-semibold text-amber-100">비밀번호 재설정 필요</h3>
+              <p className="mt-2 text-xs leading-relaxed text-slate-200">
+                계정 잠금 해제 후 최초 로그인 상태입니다. 보안을 위해 비밀번호를 즉시 변경해야
+                서비스를 이용할 수 있습니다.
+              </p>
+            </div>
+            <div className="mt-4 space-y-2">
+              <input
+                type="password"
+                value={forcePasswordCurrent}
+                onChange={(event) => setForcePasswordCurrent(event.target.value)}
+                placeholder="현재 비밀번호 (초기값: 아이디+1234)"
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
+              />
+              <input
+                type="password"
+                value={forcePasswordNew}
+                onChange={(event) => setForcePasswordNew(event.target.value)}
+                placeholder="새 비밀번호 (8자 이상)"
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
+              />
+              <input
+                type="password"
+                value={forcePasswordConfirm}
+                onChange={(event) => setForcePasswordConfirm(event.target.value)}
+                placeholder="새 비밀번호 확인"
+                className="w-full rounded-lg border border-white/15 bg-slate-800/70 px-3 py-2 text-sm outline-none"
+              />
+              {forcePasswordError ? (
+                <p className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-2 text-xs text-rose-100">
+                  {forcePasswordError}
+                </p>
+              ) : null}
+              {forcePasswordSuccess ? (
+                <p className="rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-3 py-2 text-xs text-emerald-100">
+                  {forcePasswordSuccess}
+                </p>
+              ) : null}
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => void handleForcePasswordReset()}
+                disabled={forcePasswordLoading}
+                className="rounded-lg bg-orange-500 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
+              >
+                {forcePasswordLoading ? "변경 중..." : "비밀번호 변경"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <section
+        className={`pointer-events-auto absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-t-3xl border-t border-white/15 bg-slate-900/90 text-[11px] backdrop-blur md:hidden ${
+          isMobileListCollapsed && panelView === "list" ? "h-[46px] p-2" : "max-h-[56vh] p-3"
+        }`}
+      >
+        <div className="mb-3 flex justify-center">
+          {panelView === "list" ? (
+            <button
+              type="button"
+              onClick={() => setIsMobileListCollapsed((prev) => !prev)}
+              className="px-2 py-0.5 text-[11px] font-semibold text-slate-300"
+            >
+              {isMobileListCollapsed ? "펼치기 ▲" : "접기 ▼"}
+            </button>
+          ) : (
+            <div className="h-1.5 w-14 rounded-full bg-slate-600" />
+          )}
+        </div>
+        {!(isMobileListCollapsed && panelView === "list") ? (
+        <>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setPanelView("list")}
+              className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                panelView === "list"
+                  ? "bg-orange-500 text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
+                  : "border border-white/10 bg-slate-800/75 text-slate-300"
+              }`}
+            >
+              리스트
+            </button>
+            <button
+              type="button"
+              onClick={() => setPanelView("detail")}
+              className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                panelView === "detail"
+                  ? "bg-orange-500 text-white shadow-[0_8px_24px_rgba(249,115,22,0.35)]"
+                  : "border border-white/10 bg-slate-800/75 text-slate-300"
+              }`}
+            >
+              상세
+            </button>
+          </div>
+          {panelView === "list" ? (
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] text-slate-300">정렬</span>
+              <select
+                value={restaurantSortOption}
+                onChange={(event) => setRestaurantSortOption(event.target.value as RestaurantSortOption)}
+                className="rounded-md border border-white/20 bg-slate-800/85 px-2 py-1 text-[10px] text-slate-100 outline-none"
+              >
+                <option value="rating_desc">평점 높은 순</option>
+                <option value="distance_asc">가까운 거리순</option>
+                <option value="name_asc">이름 순서</option>
+                <option value="name_desc">이름 역순</option>
+              </select>
+            </div>
+          ) : null}
         </div>
 
         {panelView === "list" && (
-          <div className="max-h-[38vh] space-y-2 overflow-y-auto pr-1">
-            {visibleRegisteredRestaurants.length > 0 ? (
+          <div className="h-[40vh] space-y-2 overflow-y-auto pr-1">
+            <div className="rounded-xl border border-white/10 bg-slate-800/45 p-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <p className="text-[11px] font-semibold text-slate-200">카테고리 선택</p>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategoryFilters([])}
+                    className="rounded-md border border-white/20 px-2 py-0.5 text-[11px] text-slate-200"
+                  >
+                    모두해제
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsCategoryFilterExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-200"
+                >
+                  <span>{isCategoryFilterExpanded ? "접기" : "열기"}</span>
+                  <span className={`inline-block transition-transform ${isCategoryFilterExpanded ? "rotate-180" : ""}`}>
+                    ▼
+                  </span>
+                </button>
+              </div>
+              {isCategoryFilterExpanded ? (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {visibleCategoryOptions.map((category) => {
+                    const selected = selectedCategoryFilters.includes(category);
+                    return (
+                      <button
+                        key={category}
+                        type="button"
+                        onClick={() =>
+                          setSelectedCategoryFilters((prev) =>
+                            prev.includes(category)
+                              ? prev.filter((item) => item !== category)
+                              : [...prev, category],
+                          )
+                        }
+                        className={`rounded-full border px-2 py-1 text-[10px] font-semibold transition ${
+                          selected
+                            ? "border-orange-300/60 bg-orange-500/30 text-orange-100"
+                            : "border-white/20 bg-slate-700/70 text-slate-200"
+                        }`}
+                      >
+                        {category}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+            {sortedVisibleRegisteredRestaurants.length > 0 ? (
               <p className="px-1 text-[11px] font-semibold text-emerald-300">등록된 맛집</p>
             ) : null}
-            {visibleRegisteredRestaurants.slice(0, 2).map((restaurant) => (
+            {sortedVisibleRegisteredRestaurants.map((restaurant) => (
               (() => {
                 const info = getDisplayInfo(restaurant);
+                const primaryMenu = getPrimaryMainMenu(restaurant);
+                const distanceLabel = getStraightDistanceLabel(restaurant);
                 return (
               <button
                 key={restaurant.id}
@@ -2405,8 +3661,12 @@ export default function Home() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold">{restaurant.name}</p>
-                    <p className="mt-1 truncate text-xs text-slate-300">{restaurant.category}</p>
+                    <p className="truncate text-xs font-semibold">
+                      {restaurant.name} / {primaryMenu}
+                    </p>
+                    <p className="mt-1 truncate text-[11px] text-slate-300">
+                      {restaurant.category} · {info.discount} · {distanceLabel}
+                    </p>
                   </div>
                   <div className="shrink-0 rounded-md border border-cyan-300/60 bg-slate-700/80 px-2 py-1 text-xs font-bold text-cyan-100">
                     ★ {info.rating > 0 ? Number(info.rating).toFixed(1) : "0.0"}
@@ -2416,12 +3676,16 @@ export default function Home() {
                 );
               })()
             ))}
-            {visibleKakaoRestaurants.length > 0 ? (
-              <p className="px-1 pt-1 text-[11px] font-semibold text-cyan-300">카카오 검색 결과</p>
+            {sortedVisibleKakaoRestaurants.length > 0 ? (
+              <p className="px-1 pt-1 text-[11px] font-semibold text-cyan-300">
+                {searchMode === "recommend" ? "AI 추천" : "카카오 검색 결과"}
+              </p>
             ) : null}
-            {visibleKakaoRestaurants.slice(0, 2).map((restaurant) => (
+            {sortedVisibleKakaoRestaurants.map((restaurant) => (
               (() => {
                 const info = getDisplayInfo(restaurant);
+                const primaryMenu = getPrimaryMainMenu(restaurant);
+                const distanceLabel = getStraightDistanceLabel(restaurant);
                 return (
               <button
                 key={restaurant.id}
@@ -2431,9 +3695,11 @@ export default function Home() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold">{restaurant.name}</p>
-                    <p className="mt-1 truncate text-xs text-slate-300">
-                      {restaurant.category} · {info.discount}
+                    <p className="truncate text-xs font-semibold">
+                      {restaurant.name} / {primaryMenu}
+                    </p>
+                    <p className="mt-1 truncate text-[11px] text-slate-300">
+                      {restaurant.category} · {info.discount} · {distanceLabel}
                     </p>
                   </div>
                   <div className="shrink-0 rounded-md border border-cyan-300/60 bg-slate-700/80 px-2 py-1 text-xs font-bold text-cyan-100">
@@ -2451,6 +3717,21 @@ export default function Home() {
                   : "검색 결과가 없습니다."}
               </div>
             ) : null}
+            {searchMode === "recommend" && recommendReasonLines.length > 0 ? (
+              <div className="flex items-start gap-2 rounded-xl border border-cyan-200/30 bg-cyan-500/10 p-3 text-cyan-100">
+                <div
+                  className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-cyan-200/40 bg-cyan-400/20 text-xs"
+                  aria-label="AI 추천"
+                  title="AI 추천"
+                >
+                  🤖
+                </div>
+                <div className="relative flex-1 rounded-xl border border-cyan-200/35 bg-slate-900/45 px-3 py-2 text-[11px] leading-relaxed">
+                  <span className="absolute -left-1 top-2 h-2 w-2 rotate-45 border-b border-l border-cyan-200/35 bg-slate-900/45" />
+                  {recommendReasonLines.join(" ")}
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
 
@@ -2460,55 +3741,60 @@ export default function Home() {
               const info = getDisplayInfo(selectedRestaurant);
               return (
                 <>
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-semibold">{selectedRestaurant.name}</p>
-              {isRegisteredRestaurant ? (
-                <button
-                  type="button"
-                  onClick={() => void openRestaurantEditModal()}
-                  className="rounded border border-white/20 px-1.5 py-0.5 text-[11px] text-slate-200"
-                >
-                  수정
-                </button>
-              ) : null}
-            </div>
-            <p className="mt-1 text-xs text-slate-300">{selectedRestaurant.category}</p>
-            {selectedMainMenus.length > 0 ? (
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {(isMainMenuExpanded ? selectedMainMenus : selectedMainMenus.slice(0, 3)).map((menu) => (
-                    <span
-                      key={menu}
-                      className="inline-flex rounded-full border border-white/20 bg-slate-800/70 px-2 py-0.5 text-[10px] text-slate-100"
-                    >
-                      {menu}
-                    </span>
-                  ))}
-                  {selectedMainMenus.length > 3 ? (
+            <div className="flex items-stretch justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-0.5 text-[11px]">
+                <div className="flex items-center gap-1.5">
+                  <p className="truncate text-xs font-semibold">{selectedRestaurant.name}</p>
+                  {isRegisteredRestaurant ? (
                     <button
                       type="button"
-                      onClick={() => setIsMainMenuExpanded((prev) => !prev)}
-                      className="inline-flex rounded-full border border-white/25 bg-slate-700/80 px-2 py-0.5 text-[10px] text-slate-200"
+                      onClick={() => void openRestaurantEditModal()}
+                      className="shrink-0 rounded border border-white/20 px-1.5 py-0.5 text-[10px] text-slate-200"
                     >
-                      {isMainMenuExpanded ? "접기" : "..."}
+                      수정
                     </button>
                   ) : null}
-                </div>
-            ) : null}
-            {isRegisteredRestaurant ? (
-              <>
-                <div className="mt-2 rounded-xl border-2 border-cyan-300 bg-slate-800/65 p-2.5 shadow-[0_0_0_2px_rgba(34,211,238,0.2),0_10px_22px_rgba(15,23,42,0.42)]">
-                  <p className="text-[11px] font-semibold tracking-wide text-cyan-100">평균 평점</p>
-                  <p className="mt-1 flex items-center gap-2 text-2xl font-black leading-none text-white">
-                    <span className="text-base">
-                      {renderAverageStars(restaurantReviewState?.averageRating ?? 0)}
+                  {isAdmin && selectedRestaurant.isHidden ? (
+                    <span className="shrink-0 rounded-full border border-amber-300/60 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
+                      미표시
                     </span>
-                    <span>/</span>
-                    <span>{restaurantReviewState ? restaurantReviewState.averageRating.toFixed(1) : "-"}</span>
-                  </p>
+                  ) : null}
                 </div>
-                <p className="mt-1 text-xs text-emerald-300">
+                <p className="truncate text-slate-300">
+                  {selectedRestaurant.category}
+                  {selectedRestaurant.registeredBaseLabel
+                    ? ` · ${selectedRestaurant.registeredBaseLabel} 기준${
+                        selectedRestaurant.baseDistanceKm !== null &&
+                        selectedRestaurant.baseDistanceKm !== undefined
+                          ? ` 직선거리 ${selectedRestaurant.baseDistanceKm.toFixed(3)}km`
+                          : ""
+                      }`
+                    : ""}
+                </p>
+                <p className="truncate text-slate-200">
+                  {selectedMainMenus.length > 0
+                    ? `메뉴: ${(isMainMenuExpanded ? selectedMainMenus : selectedMainMenus.slice(0, 3)).join(", ")}`
+                    : "메뉴: 메뉴 미등록"}
+                </p>
+                <p className="truncate text-emerald-300">
                   할인정보: {restaurantReviewState ? restaurantReviewState.discountInfoSummary : "-"}
                 </p>
+              </div>
+              {isRegisteredRestaurant ? (
+                <div className="shrink-0 self-stretch">
+                  <div className="flex h-full min-h-[76px] w-[74px] flex-col items-center justify-center rounded-md border border-cyan-300/60 bg-slate-700/80 px-1 text-cyan-100">
+                    <span className="text-[9px] leading-none">
+                      {renderAverageStars(restaurantReviewState?.averageRating ?? 0)}
+                    </span>
+                    <span className="mt-1 text-lg font-black leading-none">
+                      {restaurantReviewState ? restaurantReviewState.averageRating.toFixed(1) : "-"}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            {isRegisteredRestaurant ? (
+              <>
                 {restaurantReviewState && restaurantReviewState.discountHistory.length > 1 ? (
                   <div className="mt-1">
                     <button
@@ -2604,44 +3890,55 @@ export default function Home() {
                   </div>
                 ) : null}
                 {loggedInUser ? (
-                  <div className="mt-2 space-y-2 rounded-lg border border-white/10 bg-slate-700/60 p-2">
-                    <p className="text-xs font-semibold text-slate-200">내 평점 · 한줄평 저장</p>
-                    <select
-                      value={ratingInput}
-                      onChange={(event) => setRatingInput(event.target.value)}
-                      className="w-full rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-xs outline-none"
+                  <div className="mt-2 rounded-lg border border-white/10 bg-slate-700/60 p-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsMobileReviewComposerOpen((prev) => !prev)}
+                      className="w-full rounded-md border border-cyan-300/40 bg-cyan-500/20 px-2 py-1.5 text-[11px] font-semibold text-cyan-100"
                     >
-                      <option value="1">★ 1</option>
-                      <option value="2">★★ 2</option>
-                      <option value="3">★★★ 3</option>
-                      <option value="4">★★★★ 4</option>
-                      <option value="5">★★★★★ 5</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={reviewInput}
-                      onChange={(event) => setReviewInput(event.target.value)}
-                      placeholder="내 한줄평"
-                      className="w-full rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-xs outline-none"
-                    />
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveMyReview()}
-                        className="flex-1 rounded-md bg-orange-500 px-2 py-1 text-xs font-semibold"
-                      >
-                        {editingReviewId ? "내 평점 한줄평 수정" : "내 평점 한줄평 저장"}
-                      </button>
-                      {editingReviewId ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteMyReview(editingReviewId)}
-                          className="rounded-md border border-rose-300/40 px-2 py-1 text-xs font-semibold text-rose-200"
+                      {isMobileReviewComposerOpen ? "한줄평 등록 닫기" : "한줄평 등록"}
+                    </button>
+                    {isMobileReviewComposerOpen ? (
+                      <div className="mt-2 space-y-2">
+                        <p className="text-[11px] font-semibold text-slate-200">내 평점 · 한줄평 저장</p>
+                        <select
+                          value={ratingInput}
+                          onChange={(event) => setRatingInput(event.target.value)}
+                          className="w-full rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-[11px] outline-none"
                         >
-                          삭제
-                        </button>
-                      ) : null}
-                    </div>
+                          <option value="1">★ 1</option>
+                          <option value="2">★★ 2</option>
+                          <option value="3">★★★ 3</option>
+                          <option value="4">★★★★ 4</option>
+                          <option value="5">★★★★★ 5</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={reviewInput}
+                          onChange={(event) => setReviewInput(event.target.value)}
+                          placeholder="내 한줄평"
+                          className="w-full rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-[11px] outline-none"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveMyReview()}
+                            className="flex-1 rounded-md bg-orange-500 px-2 py-1 text-[11px] font-semibold"
+                          >
+                            {editingReviewId ? "내 평점 한줄평 수정" : "내 평점 한줄평 저장"}
+                          </button>
+                          {editingReviewId ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMyReview(editingReviewId)}
+                              className="rounded-md border border-rose-300/40 px-2 py-1 text-[11px] font-semibold text-rose-200"
+                            >
+                              삭제
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 ) : (
                   <p className="mt-2 rounded-lg border border-cyan-300/30 bg-cyan-500/20 px-2 py-2 text-xs text-cyan-100">
@@ -2656,7 +3953,7 @@ export default function Home() {
                   <select
                     value={ratingInput}
                     onChange={(event) => setRatingInput(event.target.value)}
-                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
+                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
                   >
                     <option value="1">★ 1</option>
                     <option value="2">★★ 2</option>
@@ -2667,7 +3964,7 @@ export default function Home() {
                   <select
                     value={searchCategoryInput}
                     onChange={(event) => setSearchCategoryInput(event.target.value)}
-                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
+                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
                   >
                     {PRIMARY_CATEGORIES.map((category) => (
                       <option key={category} value={category}>
@@ -2675,13 +3972,13 @@ export default function Home() {
                       </option>
                     ))}
                   </select>
-                  {searchCategoryInput === "기타" ? (
+                  {isOtherCategory(searchCategoryInput) ? (
                     <input
                       type="text"
                       value={searchCategoryCustomInput}
                       onChange={(event) => setSearchCategoryCustomInput(event.target.value)}
                       placeholder="기타 종류 입력"
-                      className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
+                      className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
                     />
                   ) : null}
                   <input
@@ -2689,29 +3986,40 @@ export default function Home() {
                     value={searchMainMenuInput}
                     onChange={(event) => setSearchMainMenuInput(event.target.value)}
                     placeholder="대표 메뉴"
-                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
+                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
                   />
                   <input
                     type="text"
                     value={discountInput}
                     onChange={(event) => setDiscountInput(event.target.value)}
                     placeholder="할인 정보 (선택)"
-                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={reviewInput}
-                    onChange={(event) => setReviewInput(event.target.value)}
-                    placeholder="한줄평"
-                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-xs outline-none"
+                    className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
                   />
                   <button
                     type="button"
-                    onClick={handleSaveNote}
-                    className="mt-2 rounded-md bg-orange-500 px-2 py-1 text-xs font-semibold"
+                    onClick={() => setIsMobileReviewComposerOpen((prev) => !prev)}
+                    className="mt-2 w-full rounded-md border border-cyan-300/40 bg-cyan-500/20 px-2 py-1.5 text-[11px] font-semibold text-cyan-100"
                   >
-                    저장
+                    {isMobileReviewComposerOpen ? "한줄평 등록 닫기" : "한줄평 등록"}
                   </button>
+                  {isMobileReviewComposerOpen ? (
+                    <>
+                      <input
+                        type="text"
+                        value={reviewInput}
+                        onChange={(event) => setReviewInput(event.target.value)}
+                        placeholder="한줄평"
+                        className="mt-2 w-full rounded-lg border border-white/15 bg-slate-700/70 px-2 py-2 text-[11px] outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveNote}
+                        className="mt-2 rounded-md bg-orange-500 px-2 py-1 text-[11px] font-semibold"
+                      >
+                        저장
+                      </button>
+                    </>
+                  ) : null}
                 </>
               </>
             )}
@@ -2751,7 +4059,7 @@ export default function Home() {
                 className="rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-xs outline-none"
               />
             </div>
-            {createCategory === "기타" ? (
+            {isOtherCategory(createCategory) ? (
               <input
                 value={createCategoryCustom}
                 onChange={(event) => setCreateCategoryCustom(event.target.value)}
@@ -2784,15 +4092,33 @@ export default function Home() {
               placeholder="한줄평"
               className="w-full rounded-lg border border-white/15 bg-slate-800 px-2 py-2 text-xs outline-none"
             />
-            <button
-              type="button"
-              onClick={saveRestaurantFromPending}
-              className="w-full rounded-lg bg-orange-500 px-2 py-2 text-xs font-semibold"
-            >
-              위치 기반 등록 저장
-            </button>
+            {createFormError ? (
+              <p className="text-xs text-rose-300">{createFormError}</p>
+            ) : null}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  closeCreateForm();
+                  setIsRegisterMode(false);
+                  setPanelView("list");
+                }}
+                className="w-full rounded-lg border border-white/25 bg-slate-700/85 px-2 py-2 text-xs font-semibold text-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={saveRestaurantFromPending}
+                className="w-full rounded-lg bg-orange-500 px-2 py-2 text-xs font-semibold"
+              >
+                위치 기반 등록 저장
+              </button>
+            </div>
           </div>
         )}
+        </>
+        ) : null}
       </section>
     </main>
   );
