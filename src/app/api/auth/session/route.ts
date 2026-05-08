@@ -25,15 +25,17 @@ export async function GET(request: Request) {
   const supabase = getSupabaseAdminClient() as any;
   const { data: member } = await supabase
     .from("members")
-    .select("require_password_change")
+    .select("role_code, require_password_change")
     .eq("username", payload.username)
     .maybeSingle();
+
+  const normalizedRoleCode = (member?.role_code ?? payload.roleCode ?? "").trim().toLowerCase();
 
   return NextResponse.json({
     user: {
       username: payload.username,
       nickname: payload.nickname,
-      roleCode: payload.roleCode,
+      roleCode: normalizedRoleCode,
       requirePasswordChange: Boolean(member?.require_password_change),
     },
   });

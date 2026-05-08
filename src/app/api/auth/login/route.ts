@@ -87,12 +87,13 @@ export async function POST(request: Request) {
         .eq("username", member.username);
     }
 
-    const token = createSessionToken(member.username, member.nickname, member.role_code);
+    const normalizedRoleCode = (member.role_code ?? "").trim().toLowerCase() || "user";
+    const token = createSessionToken(member.username, member.nickname, normalizedRoleCode);
     const response = NextResponse.json({
       user: {
         username: member.username,
         nickname: member.nickname,
-        roleCode: member.role_code,
+        roleCode: normalizedRoleCode,
         requirePasswordChange: Boolean(member.require_password_change),
       },
       message: "로그인되었습니다.",

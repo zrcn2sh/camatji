@@ -337,6 +337,10 @@ export default function Home() {
     null,
   );
 
+  const normalizeRoleCode = useCallback((roleCode: string | undefined | null) => {
+    return (roleCode ?? "").trim().toLowerCase();
+  }, []);
+
   const selectedRestaurant = useMemo(
     () => restaurantResults.find((restaurant) => restaurant.id === selectedId),
     [restaurantResults, selectedId],
@@ -346,15 +350,16 @@ export default function Home() {
     if (!loggedInUser) {
       return null;
     }
-    if (loggedInUser.roleCode === "admin") {
+    const roleCode = normalizeRoleCode(loggedInUser.roleCode);
+    if (roleCode === "admin") {
       return { label: "A", title: "Admin" };
     }
-    if (loggedInUser.roleCode === "junior_board") {
+    if (roleCode === "junior_board") {
       return { label: "J", title: "Junior Board" };
     }
     return null;
-  }, [loggedInUser]);
-  const isAdmin = loggedInUser?.roleCode === "admin";
+  }, [loggedInUser, normalizeRoleCode]);
+  const isAdmin = normalizeRoleCode(loggedInUser?.roleCode) === "admin";
   const getRankCrown = useCallback((rank: number) => {
     if (rank === 1) return <span className="text-amber-300">👑</span>;
     if (rank === 2) return <span className="text-slate-300">👑</span>;
@@ -1303,7 +1308,8 @@ export default function Home() {
   const refreshRegisteredRestaurants = useCallback(
     async (preserveSelected = true) => {
       try {
-        const includeHidden = loggedInUserRef.current?.roleCode === "admin" ? "?includeHidden=1" : "";
+        const includeHidden =
+          normalizeRoleCode(loggedInUserRef.current?.roleCode) === "admin" ? "?includeHidden=1" : "";
         const response = await fetch(`/api/restaurants${includeHidden}`);
         if (!response.ok) {
           return;
@@ -1487,7 +1493,7 @@ export default function Home() {
     } catch {
       // Ignore branch fetch errors and keep defaults.
     }
-  }, []);
+  }, [normalizeRoleCode]);
 
   const handleSaveBranch = useCallback(async () => {
     const label = newBranchLabel.trim();
@@ -2051,7 +2057,7 @@ export default function Home() {
                 {base.label}
               </option>
             ))}
-            {loggedInUser?.roleCode === "admin" ? (
+            {normalizeRoleCode(loggedInUser?.roleCode) === "admin" ? (
               <option value="__add_branch__">+ 지사 추가</option>
             ) : null}
           </select>
@@ -2322,7 +2328,7 @@ export default function Home() {
                     {base.label}
                   </option>
                 ))}
-                {loggedInUser?.roleCode === "admin" ? (
+                {normalizeRoleCode(loggedInUser?.roleCode) === "admin" ? (
                   <option value="__add_branch__">+ 지사 추가</option>
                 ) : null}
               </select>
